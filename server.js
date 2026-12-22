@@ -1,0 +1,555 @@
+'use strict';
+// سيستم الحسابات — سيرفر Node بدون أي مكتبات خارجية
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { open, hashPassword, checkPassword } = require('./db');
+
+const SECTIONS = ['parties', 'goods', 'freight', 'expenses', 'money', 'usd', 'trucks', 'custody', 'stock', 'memos', 'reports'];
+const SESSION_MS = 12 * 3600 * 1000;
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const fail = (status, message) => { throw new HttpError(status, message); };
+
+// ---------- التحقق من المدخلات ----------
+const str = (v, label, { required = false, max = 500 } = {}) => {
+  const s = typeof v === 'string' ? v.trim() : '';
+  if (required && !s) fail(400, `${label} مطلوب`);
+  if (s.length > max) fail(400, `${label} طويل جداً`);
+  return s;
+};
+const num = (v, label) => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() ? Number(v) : NaN;
+  if (!Number.isFinite(n) || Math.abs(n) > 1e11) fail(400, `${label} غير صحيح`);
+  return n;
+};
+const cents = (v, label) => Math.round(num(v, label) * 100);
+const positiveCents = (v, label) => { const c = cents(v, label); if (c <= 0) fail(400, `${label} لازم يكون أكبر من صفر`); return c; };
+const date = (v) => {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || new Date(v + 'T00:00:00Z').toJSON()?.slice(0, 10) !== v) fail(400, 'التاريخ غير صحيح');
+  return v;
+};
+const oneOf = (v, list, label) => (list.includes(v) ? v : fail(400, `${label} غير صحيح`));
+const password = (v) => { if (typeof v !== 'string' || v.length < 8 || v.length > 200) fail(400, 'كلمة السر لازم 8 حروف على الأقل'); return v; };
+
+// ---------- الصلاحيات ----------
+const can = (user, section, level = 'view') => {
+  if (user.role === 'admin') return true;
+  if (user.role !== 'staff') return false;
+  const p = user.perms[section];
+  return p === 'edit' || (level === 'view' && p === 'view');
+};
+const need = (user, section, level) => { if (!can(user, section, level)) fail(403, 'ليس لديك صلاحية'); };
+const adminOnly = (user) => { if (user.role !== 'admin') fail(403, 'للمدير فقط'); };
+const sectionOf = (kind, currency) => currency === 'USD' ? 'usd'
+  : ({ goods: 'goods', purchase: 'goods', freight: 'freight', expense: 'expenses', receipt: 'money', paid: 'money' })[kind];
+
+// موجب = بيزود المستحق على الطرف (عليه)، سالب = لصالحه (له)
+const SIGN = { goods: 1, freight: 1, expense: 1, paid: 1, receipt: -1, purchase: -1 };
+
+// مراحل حركة جرار التصدير كما في شيت الإكسيل:
+// انتظار نفق -> انتظار مخازن أبناء سيناء -> مخزن أبناء سيناء -> تم التعتيق في المعبر
+const TRUCK_STAGES = ['', 'tunnel', 'sinai_wait', 'sinai_store', 'crossing'];
+const TRUCK_STAGE_INFO = {
+  '': { current: '', tunnel_wait: '', sinai_wait: '', sinai_cleared: '', crossing_cleared: '' },
+  tunnel: { current: 'منتظر نفق', tunnel_wait: 'انتظار', sinai_wait: '', sinai_cleared: '', crossing_cleared: '' },
+  sinai_wait: { current: 'منتظر التعتيق في مخزن أبناء سيناء', tunnel_wait: 'تم', sinai_wait: 'انتظار', sinai_cleared: '', crossing_cleared: '' },
+  sinai_store: { current: 'مخزن أبناء سيناء', tunnel_wait: 'تم', sinai_wait: 'تم', sinai_cleared: 'تم', crossing_cleared: '' },
+  crossing: { current: 'تم التعتيق في المعبر', tunnel_wait: 'تم', sinai_wait: 'تم', sinai_cleared: 'تم', crossing_cleared: 'تم' },
+};
+
+function createApp(dbFile) {
+  const db = open(dbFile);
+  const q = (sql) => db.prepare(sql);
+  const all = (sql, ...a) => q(sql).all(...a);
+  const get = (sql, ...a) => q(sql).get(...a);
+  const run = (sql, ...a) => q(sql).run(...a);
+  const insert = (table, row) => {
+    const keys = Object.keys(row);
+    return Number(run(`INSERT INTO ${table} (${keys}) VALUES (${keys.map(() => '?')})`, ...keys.map((k) => row[k])).lastInsertRowid);
+  };
+  const update = (table, id, row) => {
+    const keys = Object.keys(row);
+    run(`UPDATE ${table} SET ${keys.map((k) => k + '=?')} WHERE id=?`, ...keys.map((k) => row[k]), id);
+  };
+  const tx = (fn) => {
+    db.exec('BEGIN IMMEDIATE');
+    try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
+  };
+  const log = (user, action, target, detail) =>
+    insert('audit', { at: new Date().toISOString(), user_id: user.id, action, target, detail: detail ? JSON.stringify(detail) : '' });
+
+  const partyRef = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const p = get('SELECT id FROM parties WHERE id=?', num(v, 'الطرف'));
+    return p ? p.id : fail(400, 'الطرف غير موجود');
+  };
+  const existing = (table, id) => get(`SELECT * FROM ${table} WHERE id=?`, id) || fail(404, 'غير موجود');
+  const live = (table, id) => { const r = existing(table, id); if (r.voided) fail(409, 'الحركة ملغاة'); return r; };
+
+  // ---------- الأرصدة وكشف الحساب ----------
+  function ledger(partyId, currency) {
+    const rows = all(
+      `SELECT id,date,kind,amount,description,notes,method FROM entries WHERE party_id=? AND currency=? AND voided IS NULL`, partyId, currency,
+    ).map((e) => ({ ...e, signed: SIGN[e.kind] * e.amount }));
+    if (currency === 'USD') {
+      for (const s of all('SELECT * FROM shipments WHERE party_id=? AND voided IS NULL', partyId)) {
+        const lines = all('SELECT item,pallets,qty,price,total FROM shipment_lines WHERE shipment_id=?', s.id);
+        rows.push({ id: s.id, date: s.date, kind: 'shipment_' + s.direction, amount: s.total, description: s.name, notes: s.notes, method: '', lines,
+          signed: (s.direction === 'sale' ? 1 : -1) * s.total });
+      }
+    }
+    return rows.sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
+  }
+  function statement(partyId, from, to) {
+    const party = existing('parties', partyId);
+    const out = { party: { id: party.id, name: party.name, type: party.type, phone: party.phone } };
+    for (const [currency, opening] of [['EGP', party.opening_egp], ['USD', party.opening_usd]]) {
+      let balance = opening, start = opening, debit = 0, credit = 0;
+      const rows = [];
+      for (const r of ledger(partyId, currency)) {
+        if (to && r.date > to) continue;
+        balance += r.signed;
+        if (from && r.date < from) { start = balance; continue; }
+        if (r.signed > 0) debit += r.signed; else credit -= r.signed;
+        rows.push({ ...r, balance });
+      }
+      const total = (...kinds) => rows.filter((r) => kinds.includes(r.kind)).reduce((t, r) => t + r.amount, 0);
+      const totals = {
+        freight: total('freight'), goods: total('goods'), expense: total('expense'), receipt: total('receipt'),
+        paid: total('paid'), purchase: total('purchase'), shipment_sale: total('shipment_sale'), shipment_purchase: total('shipment_purchase'),
+      };
+      out[currency] = { opening: start, debit, credit, balance, rows, totals };
+    }
+    return out;
+  }
+  const partyBalances = () => all('SELECT * FROM parties ORDER BY name').map((p) => {
+    const sum = (c) => ledger(p.id, c).reduce((t, r) => t + r.signed, p[c === 'EGP' ? 'opening_egp' : 'opening_usd']);
+    return { ...p, balance_egp: sum('EGP'), balance_usd: sum('USD') };
+  });
+
+  function truckSummary() {
+    const rows = all('SELECT coordination, stage FROM truck_movements WHERE voided IS NULL');
+    const counts = { crossing: 0, sinai_store: 0, sinai_wait: 0, tunnel_wait: 0, none: 0 };
+    const stageKey = { '': 'none', tunnel: 'tunnel_wait', sinai_wait: 'sinai_wait', sinai_store: 'sinai_store', crossing: 'crossing' };
+    const coordination = { indian: 0, ameen: 0, unknown: 0, other: 0 };
+    for (const r of rows) {
+      counts[stageKey[r.stage || '']] += 1;
+      if (r.coordination === 'تنسيق هندي') coordination.indian += 1;
+      else if (r.coordination === 'تنسيق عمي أمين') coordination.ameen += 1;
+      else if (!r.coordination || r.coordination === 'يُحدد لاحقاً') coordination.unknown += 1;
+      else coordination.other += 1;
+    }
+    const pending = get('SELECT COUNT(*) n FROM warehouse_pending WHERE voided IS NULL').n;
+    return { total: rows.length, counts, coordination, warehouse_pending: pending };
+  }
+
+  function summary() {
+    const sum = (sql, ...a) => get(sql, ...a).t || 0;
+    const e = (kind, currency = 'EGP') => sum('SELECT SUM(amount) t FROM entries WHERE kind=? AND currency=? AND voided IS NULL', kind, currency);
+    const s = (d) => sum('SELECT SUM(total) t FROM shipments WHERE direction=? AND voided IS NULL', d);
+    const c = (k) => sum('SELECT SUM(amount) t FROM custody WHERE kind=? AND voided IS NULL', k);
+    const egp = { freight: e('freight'), goods: e('goods'), expense: e('expense'), receipt: e('receipt'), purchase: e('purchase'), paid: e('paid') };
+    egp.outgoing = egp.freight + egp.goods + egp.expense; // الصادر العام المعتمد
+    egp.remaining = egp.outgoing - egp.receipt;           // المطلوب = الصادر - الوارد
+    const usd = { sales: s('sale'), received: e('receipt', 'USD'), imports: s('purchase'), paid: e('paid', 'USD') };
+    usd.due_to_us = usd.sales - usd.received;
+    usd.due_by_us = usd.imports - usd.paid;
+    const custody = { transfer: c('transfer'), spend: c('spend'), fee: c('fee') };
+    custody.spent = custody.spend + custody.fee;
+    custody.balance = custody.transfer - custody.spent;
+    return { egp, usd, custody, trucks: truckSummary(), stock: stockBalances(), memos: all('SELECT kind,currency,SUM(amount) total FROM memos WHERE voided IS NULL GROUP BY kind,currency') };
+  }
+  const stockBalances = () => all(
+    "SELECT item,unit,ROUND(SUM(CASE kind WHEN 'in' THEN qty ELSE -qty END),3) qty FROM stock WHERE voided IS NULL GROUP BY item,unit ORDER BY item");
+
+  // ---------- الحركات المسجلة ----------
+  const parseEntry = (b) => {
+    const row = {
+      date: date(b.date), kind: oneOf(b.kind, Object.keys(SIGN), 'النوع'), currency: oneOf(b.currency || 'EGP', ['EGP', 'USD'], 'العملة'),
+      amount: positiveCents(b.amount, 'المبلغ'), party_id: partyRef(b.party_id), description: str(b.description, 'البيان', { required: true }),
+      notes: str(b.notes, 'الملاحظات'), internal: str(b.internal, 'ملاحظة داخلية'), method: str(b.method, 'طريقة الدفع', { max: 50 }),
+    };
+    if (row.currency === 'USD' && !['receipt', 'paid'].includes(row.kind)) fail(400, 'الدولار: تحصيل أو سداد فقط، والبضاعة تتسجل كجرار');
+    return row;
+  };
+
+  const parseShipment = (b) => {
+    if (!Array.isArray(b.lines) || !b.lines.length || b.lines.length > 200) fail(400, 'أضف صنف واحد على الأقل');
+    const lines = b.lines.map((l) => {
+      const qty = num(l.qty, 'الكمية'), price = num(l.price, 'السعر');
+      if (qty <= 0 || price <= 0) fail(400, 'الكمية والسعر لازم أكبر من صفر');
+      return { item: str(l.item, 'الصنف', { required: true }), pallets: str(l.pallets, 'البالتات', { max: 100 }), qty, price, total: Math.round(qty * price * 100) };
+    });
+    return { lines, head: { date: date(b.date), name: str(b.name, 'اسم الجرار', { required: true, max: 200 }), direction: oneOf(b.direction, ['sale', 'purchase'], 'النوع'),
+      party_id: partyRef(b.party_id), notes: str(b.notes, 'الملاحظات'), total: lines.reduce((t, l) => t + l.total, 0) } };
+  };
+
+  const parseTruckMovement = (b) => ({
+    arrival_date: b.arrival_date ? date(b.arrival_date) : '',
+    driver_name: str(b.driver_name, 'اسم السائق', { max: 100 }),
+    cargo_type: str(b.cargo_type, 'نوع الحمولة', { required: true, max: 300 }),
+    coordination: str(b.coordination, 'التنسيق', { max: 100 }),
+    stage: oneOf(b.stage || '', TRUCK_STAGES, 'المرحلة'),
+    notes: str(b.notes, 'الملاحظات', { max: 1000 }),
+  });
+  const parseWarehousePending = (b) => ({
+    cargo_type: str(b.cargo_type, 'بيان الحمولة', { required: true, max: 300 }),
+    notes: str(b.notes, 'الملاحظات', { max: 1000 }),
+  });
+  const decorateTruck = (t) => ({ ...t, ...TRUCK_STAGE_INFO[t.stage || ''] });
+
+  // جداول بسيطة: عهدة، مخزن، بنود خارج الحسبة
+  const SIMPLE = {
+    custody: (b) => ({ date: date(b.date), kind: oneOf(b.kind, ['transfer', 'spend', 'fee'], 'النوع'), amount: positiveCents(b.amount, 'المبلغ'),
+      rate: b.rate ? num(b.rate, 'سعر الصرف') : null, description: str(b.description, 'البيان', { required: true }) }),
+    stock: (b) => ({ date: date(b.date), item: str(b.item, 'الصنف', { required: true, max: 200 }), unit: str(b.unit, 'الوحدة', { max: 30 }),
+      kind: oneOf(b.kind, ['in', 'out'], 'النوع'), qty: num(b.qty, 'الكمية') > 0 ? num(b.qty, 'الكمية') : fail(400, 'الكمية لازم أكبر من صفر'), notes: str(b.notes, 'الملاحظات') }),
+    memos: (b) => ({ date: date(b.date), kind: oneOf(b.kind, ['off_books', 'third_party'], 'النوع'), currency: oneOf(b.currency || 'EGP', ['EGP', 'USD'], 'العملة'),
+      amount: cents(b.amount, 'المبلغ'), description: str(b.description, 'البيان', { required: true }) }),
+  };
+  const checkStock = () => { if (stockBalances().some((s) => s.qty < 0)) fail(400, 'الرصيد في المخزن لا يكفي'); };
+
+  // ---------- المستخدمين ----------
+  const publicUser = (u) => ({ id: u.id, username: u.username, name: u.name, role: u.role, perms: typeof u.perms === 'string' ? JSON.parse(u.perms) : u.perms,
+    party_id: u.party_id, active: u.active, must_change: u.must_change });
+  const parseUser = (b) => {
+    const role = oneOf(b.role, ['admin', 'staff', 'party'], 'الدور');
+    const perms = {};
+    if (role === 'staff') for (const s of SECTIONS) if (['view', 'edit'].includes(b.perms?.[s])) perms[s] = b.perms[s];
+    const party_id = role === 'party' ? partyRef(b.party_id) || fail(400, 'اختر العميل (مستورد) / المورد (شركة)') : null;
+    return { username: str(b.username, 'اسم المستخدم', { required: true, max: 50 }), name: str(b.name, 'الاسم', { required: true, max: 100 }), role,
+      perms: JSON.stringify(perms), party_id, active: b.active === false || b.active === 0 ? 0 : 1 };
+  };
+  const unique = (fn) => { try { return fn(); } catch (e) { if (/UNIQUE/.test(e.message)) fail(409, 'الاسم مستخدم من قبل'); throw e; } };
+
+  // ---------- المسارات ----------
+  const routes = [];
+  const route = (method, pattern, handler) => routes.push({ method, re: new RegExp('^/api' + pattern + '$'), handler });
+
+  const attempts = new Map(); // حماية من تخمين كلمة السر
+  route('POST', '/login', ({ body, res, req }) => {
+    const username = str(body.username, 'اسم المستخدم', { required: true, max: 50 });
+    const key = req.socket.remoteAddress + '|' + username.toLowerCase();
+    const a = attempts.get(key);
+    if (a && a.count >= 5 && a.until > Date.now()) fail(429, 'محاولات كتير، استنى 15 دقيقة');
+    const u = get('SELECT * FROM users WHERE username=? AND active=1', username);
+    if (!u || typeof body.password !== 'string' || !checkPassword(body.password, u.pass)) {
+      attempts.set(key, { count: (a && a.until > Date.now() ? a.count : 0) + 1, until: Date.now() + 15 * 60000 });
+      fail(401, 'اسم المستخدم أو كلمة السر غلط');
+    }
+    attempts.delete(key);
+    run('DELETE FROM sessions WHERE expires<?', Date.now());
+    const token = crypto.randomBytes(32).toString('hex');
+    insert('sessions', { token: sha(token), user_id: u.id, expires: Date.now() + SESSION_MS });
+    const secure = process.env.SECURE_COOKIE === '1' ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}${secure}`);
+    return publicUser(u);
+  });
+  route('POST', '/logout', ({ token, res }) => {
+    run('DELETE FROM sessions WHERE token=?', sha(token));
+    res.setHeader('Set-Cookie', 'sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+    return {};
+  });
+  route('GET', '/me', ({ user }) => publicUser(user));
+  route('POST', '/password', ({ user, body, token }) => {
+    if (typeof body.current !== 'string' || !checkPassword(body.current, user.pass)) fail(400, 'كلمة السر الحالية غلط');
+    const next = password(body.next);
+    if (next === body.current) fail(400, 'اختار كلمة سر مختلفة');
+    update('users', user.id, { pass: hashPassword(next), must_change: 0 });
+    run('DELETE FROM sessions WHERE user_id=? AND token<>?', user.id, sha(token));
+    log(user, 'password', 'users:' + user.id);
+    return {};
+  });
+
+  // بوابة العميل: كشف حسابه هو فقط
+  route('GET', '/my-statement', ({ user, url }) => {
+    if (user.role !== 'party') fail(403, 'للعملاء فقط');
+    return statement(user.party_id, url.searchParams.get('from'), url.searchParams.get('to'));
+  });
+
+  // قائمة أسماء للاختيار في النماذج (بدون أرصدة)
+  route('GET', '/party-names', ({ user }) => {
+    if (user.role === 'party') fail(403, 'ليس لديك صلاحية');
+    return all('SELECT id,name,type,active FROM parties ORDER BY name');
+  });
+  route('GET', '/parties', ({ user }) => {
+    need(user, 'parties');
+    const rows = partyBalances();
+    return can(user, 'reports') ? rows : rows.map(({ balance_egp, balance_usd, opening_egp, opening_usd, ...p }) => p);
+  });
+  const parseParty = (b) => ({ name: str(b.name, 'الاسم', { required: true, max: 200 }), type: oneOf(b.type, ['client', 'trader', 'supplier'], 'النوع'),
+    phone: str(b.phone, 'التليفون', { max: 30 }), notes: str(b.notes, 'الملاحظات'), opening_egp: cents(b.opening_egp || 0, 'رصيد أول المدة'),
+    opening_usd: cents(b.opening_usd || 0, 'رصيد أول المدة'), active: b.active === false || b.active === 0 ? 0 : 1 });
+  route('POST', '/parties', ({ user, body }) => {
+    need(user, 'parties', 'edit');
+    const row = parseParty(body);
+    // الأرصدة الافتتاحية تغير الحسابات، فمحتاجة صلاحية التقارير
+    if ((row.opening_egp || row.opening_usd) && !can(user, 'reports', 'edit')) fail(403, 'رصيد أول المدة يحتاج صلاحية تعديل التقارير');
+    const id = unique(() => insert('parties', row));
+    log(user, 'create', 'parties:' + id, row);
+    return { id };
+  });
+  route('PUT', '/parties/(\\d+)', ({ user, body, id }) => {
+    need(user, 'parties', 'edit');
+    const before = existing('parties', id);
+    const row = parseParty(body);
+    if (!can(user, 'reports', 'edit')) { row.opening_egp = before.opening_egp; row.opening_usd = before.opening_usd; }
+    unique(() => update('parties', id, row));
+    log(user, 'update', 'parties:' + id, { before, after: row });
+    return {};
+  });
+  route('GET', '/statement/(\\d+)', ({ user, id, url }) => {
+    need(user, 'reports');
+    return statement(id, url.searchParams.get('from'), url.searchParams.get('to'));
+  });
+  route('GET', '/summary', ({ user }) => { need(user, 'reports'); return summary(); });
+
+  route('GET', '/entries', ({ user }) => all(
+    `SELECT e.*, p.name party, u.name author FROM entries e LEFT JOIN parties p ON p.id=e.party_id JOIN users u ON u.id=e.created_by ORDER BY e.date DESC, e.id DESC`,
+  ).filter((e) => can(user, sectionOf(e.kind, e.currency))));
+  route('POST', '/entries', ({ user, body }) => {
+    const row = parseEntry(body);
+    need(user, sectionOf(row.kind, row.currency), 'edit');
+    const id = insert('entries', { ...row, created_by: user.id });
+    log(user, 'create', 'entries:' + id, row);
+    return { id };
+  });
+  route('PUT', '/entries/(\\d+)', ({ user, body, id }) => {
+    const before = live('entries', id);
+    need(user, sectionOf(before.kind, before.currency), 'edit');
+    const row = parseEntry(body);
+    need(user, sectionOf(row.kind, row.currency), 'edit');
+    update('entries', id, row);
+    log(user, 'update', 'entries:' + id, { before, after: row });
+    return {};
+  });
+  const voidRow = (table, user, id, body) => {
+    const reason = str(body.reason, 'سبب الإلغاء', { required: true, max: 200 });
+    update(table, id, { voided: reason });
+    log(user, 'void', `${table}:${id}`, { reason });
+  };
+  route('POST', '/entries/(\\d+)/void', ({ user, body, id }) => {
+    const e = live('entries', id);
+    need(user, sectionOf(e.kind, e.currency), 'edit');
+    voidRow('entries', user, id, body);
+    return {};
+  });
+
+  route('GET', '/shipments', ({ user }) => {
+    need(user, 'usd');
+    const lines = all('SELECT * FROM shipment_lines ORDER BY id');
+    return all('SELECT s.*, p.name party FROM shipments s LEFT JOIN parties p ON p.id=s.party_id ORDER BY s.date DESC, s.id DESC')
+      .map((s) => ({ ...s, lines: lines.filter((l) => l.shipment_id === s.id) }));
+  });
+  const saveLines = (id, lines) => {
+    run('DELETE FROM shipment_lines WHERE shipment_id=?', id);
+    for (const l of lines) insert('shipment_lines', { shipment_id: id, ...l });
+  };
+  route('POST', '/shipments', ({ user, body }) => {
+    need(user, 'usd', 'edit');
+    const { head, lines } = parseShipment(body);
+    return tx(() => {
+      const id = insert('shipments', { ...head, created_by: user.id });
+      saveLines(id, lines);
+      log(user, 'create', 'shipments:' + id, { ...head, lines });
+      return { id };
+    });
+  });
+  route('PUT', '/shipments/(\\d+)', ({ user, body, id }) => {
+    need(user, 'usd', 'edit');
+    const before = live('shipments', id);
+    const { head, lines } = parseShipment(body);
+    return tx(() => {
+      const oldLines = all('SELECT item,pallets,qty,price,total FROM shipment_lines WHERE shipment_id=?', id);
+      update('shipments', id, head);
+      saveLines(id, lines);
+      log(user, 'update', 'shipments:' + id, { before: { ...before, lines: oldLines }, after: { ...head, lines } });
+      return {};
+    });
+  });
+  route('POST', '/shipments/(\\d+)/void', ({ user, body, id }) => {
+    need(user, 'usd', 'edit');
+    live('shipments', id);
+    voidRow('shipments', user, id, body);
+    return {};
+  });
+
+  route('GET', '/trucks', ({ user }) => {
+    need(user, 'trucks');
+    const movements = all(
+      'SELECT t.*, u.name author FROM truck_movements t JOIN users u ON u.id=t.created_by ORDER BY t.id',
+    ).map(decorateTruck);
+    const warehouse = all(
+      'SELECT w.*, u.name author FROM warehouse_pending w JOIN users u ON u.id=w.created_by ORDER BY w.id',
+    );
+    return { movements, warehouse, summary: truckSummary() };
+  });
+  route('POST', '/trucks/movements', ({ user, body }) => {
+    need(user, 'trucks', 'edit');
+    const row = parseTruckMovement(body);
+    const id = insert('truck_movements', { ...row, created_by: user.id });
+    log(user, 'create', 'truck_movements:' + id, row);
+    return { id };
+  });
+  route('PUT', '/trucks/movements/(\\d+)', ({ user, body, id }) => {
+    need(user, 'trucks', 'edit');
+    const before = live('truck_movements', id);
+    const row = parseTruckMovement(body);
+    update('truck_movements', id, row);
+    log(user, 'update', 'truck_movements:' + id, { before, after: row });
+    return {};
+  });
+  route('POST', '/trucks/movements/(\\d+)/void', ({ user, body, id }) => {
+    need(user, 'trucks', 'edit');
+    live('truck_movements', id);
+    voidRow('truck_movements', user, id, body);
+    return {};
+  });
+  route('POST', '/trucks/warehouse', ({ user, body }) => {
+    need(user, 'trucks', 'edit');
+    const row = parseWarehousePending(body);
+    const id = insert('warehouse_pending', { ...row, created_by: user.id });
+    log(user, 'create', 'warehouse_pending:' + id, row);
+    return { id };
+  });
+  route('PUT', '/trucks/warehouse/(\\d+)', ({ user, body, id }) => {
+    need(user, 'trucks', 'edit');
+    const before = live('warehouse_pending', id);
+    const row = parseWarehousePending(body);
+    update('warehouse_pending', id, row);
+    log(user, 'update', 'warehouse_pending:' + id, { before, after: row });
+    return {};
+  });
+  route('POST', '/trucks/warehouse/(\\d+)/void', ({ user, body, id }) => {
+    need(user, 'trucks', 'edit');
+    live('warehouse_pending', id);
+    voidRow('warehouse_pending', user, id, body);
+    return {};
+  });
+
+  for (const [table, parse] of Object.entries(SIMPLE)) {
+    route('GET', `/${table}`, ({ user }) => { need(user, table); return all(`SELECT * FROM ${table} ORDER BY date DESC, id DESC`); });
+    route('POST', `/${table}`, ({ user, body }) => {
+      need(user, table, 'edit');
+      const row = parse(body);
+      return tx(() => {
+        const id = insert(table, { ...row, created_by: user.id });
+        if (table === 'stock') checkStock();
+        log(user, 'create', `${table}:${id}`, row);
+        return { id };
+      });
+    });
+    route('PUT', `/${table}/(\\d+)`, ({ user, body, id }) => {
+      need(user, table, 'edit');
+      const before = live(table, id);
+      const row = parse(body);
+      return tx(() => {
+        update(table, id, row);
+        if (table === 'stock') checkStock();
+        log(user, 'update', `${table}:${id}`, { before, after: row });
+        return {};
+      });
+    });
+    route('POST', `/${table}/(\\d+)/void`, ({ user, body, id }) => {
+      need(user, table, 'edit');
+      live(table, id);
+      return tx(() => { voidRow(table, user, id, body); if (table === 'stock') checkStock(); return {}; });
+    });
+  }
+
+  route('GET', '/users', ({ user }) => { adminOnly(user); return all('SELECT * FROM users ORDER BY id').map(publicUser); });
+  route('POST', '/users', ({ user, body }) => {
+    adminOnly(user);
+    const row = { ...parseUser(body), pass: hashPassword(password(body.password)) };
+    const id = unique(() => insert('users', row));
+    log(user, 'create', 'users:' + id, { username: row.username, role: row.role, perms: row.perms, party_id: row.party_id });
+    return { id };
+  });
+  route('PUT', '/users/(\\d+)', ({ user, body, id }) => {
+    adminOnly(user);
+    existing('users', id);
+    const row = parseUser(body);
+    if (id === user.id && (row.role !== 'admin' || !row.active)) fail(400, 'مينفعش توقف أو تنزل صلاحيات حسابك');
+    if (body.password) Object.assign(row, { pass: hashPassword(password(body.password)), must_change: 1 });
+    unique(() => update('users', id, row));
+    if (id !== user.id) run('DELETE FROM sessions WHERE user_id=?', id); // التغيير يسري فوراً
+    log(user, 'update', 'users:' + id, { username: row.username, role: row.role, perms: row.perms, party_id: row.party_id, active: row.active, password_reset: !!body.password });
+    return {};
+  });
+  route('GET', '/audit', ({ user }) => {
+    adminOnly(user);
+    return all('SELECT a.*, u.name author FROM audit a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 500');
+  });
+  route('GET', '/backup', ({ user, res }) => {
+    adminOnly(user);
+    const tmp = dbFile + '.backup-' + crypto.randomBytes(4).toString('hex');
+    db.exec(`VACUUM INTO '${tmp.replaceAll("'", "''")}'`);
+    const data = fs.readFileSync(tmp);
+    fs.unlinkSync(tmp);
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': `attachment; filename="backup-${new Date().toISOString().slice(0, 10)}.db"` });
+    res.end(data);
+  });
+
+  // ---------- الخادم ----------
+  const STATIC = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
+  const sha = (t) => crypto.createHash('sha256').update(t).digest('hex');
+  const readBody = (req) => new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > 200_000) { reject(new HttpError(413, 'الطلب كبير')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      try { const v = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {}; resolve(v && typeof v === 'object' ? v : {}); } catch { reject(new HttpError(400, 'طلب غير صالح')); }
+    });
+  });
+
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    try {
+      const url = new URL(req.url, 'http://x');
+      if (!url.pathname.startsWith('/api/')) {
+        const f = STATIC[url.pathname];
+        if (!f) { res.writeHead(404); return res.end('404'); }
+        res.writeHead(200, { 'Content-Type': f[1] + '; charset=utf-8', 'Cache-Control': 'no-cache' });
+        return res.end(fs.readFileSync(path.join(__dirname, 'public', f[0])));
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      // الهيدر المخصص يمنع أي موقع تاني من إرسال طلبات باسم المستخدم (CSRF)
+      if (req.method !== 'GET' && req.headers['x-app'] !== '1') fail(403, 'طلب مرفوض');
+      let match;
+      const r = routes.find((x) => x.method === req.method && (match = url.pathname.match(x.re)));
+      if (!r) fail(404, 'غير موجود');
+      const token = /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1] || '';
+      let user = null;
+      if (url.pathname !== '/api/login') {
+        user = get('SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.active=1', sha(token), Date.now());
+        if (!user) fail(401, 'سجل دخول الأول');
+        user.perms = JSON.parse(user.perms);
+        if (user.must_change && !['/api/me', '/api/password', '/api/logout'].includes(url.pathname)) fail(403, 'غير كلمة السر الأول');
+      }
+      const body = req.method === 'GET' ? {} : await readBody(req);
+      const result = r.handler({ req, res, url, user, body, token, id: match[1] ? Number(match[1]) : null });
+      if (!res.writableEnded) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(result)); }
+    } catch (e) {
+      const status = e.status || 500;
+      if (status === 500) console.error(e);
+      if (!res.headersSent) res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: status === 500 ? 'خطأ في السيرفر' : e.message }));
+    }
+  });
+  server.on('close', () => db.close());
+  return server;
+}
+
+module.exports = { createApp };
+
+if (require.main === module) {
+  const file = process.env.DB_FILE || path.join(__dirname, 'data', 'hesabat.db');
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST || '127.0.0.1';
+  createApp(file).listen(port, host, () => console.log(`السيستم شغال: http://localhost:${port}`));
+}

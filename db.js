@@ -1,0 +1,152 @@
+'use strict';
+const { DatabaseSync } = require('node:sqlite');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const SCHEMA = `
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS parties (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  type TEXT NOT NULL CHECK (type IN ('client','trader','supplier')),
+  phone TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  opening_egp INTEGER NOT NULL DEFAULT 0,  -- بالقروش، موجب = عليه لينا
+  opening_usd INTEGER NOT NULL DEFAULT 0,  -- بالسنت
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('admin','staff','party')),
+  perms TEXT NOT NULL DEFAULT '{}',
+  party_id INTEGER REFERENCES parties(id),
+  pass TEXT NOT NULL,
+  must_change INTEGER NOT NULL DEFAULT 1,
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,           -- sha256 للتوكن، مش التوكن نفسه
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entries (
+  id INTEGER PRIMARY KEY,
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('goods','freight','expense','receipt','paid','purchase')),
+  currency TEXT NOT NULL CHECK (currency IN ('EGP','USD')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  party_id INTEGER REFERENCES parties(id),
+  description TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',      -- يظهر للعميل
+  internal TEXT NOT NULL DEFAULT '',   -- داخلي فقط
+  method TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT                          -- سبب الإلغاء
+);
+CREATE INDEX IF NOT EXISTS entries_party ON entries(party_id, date);
+CREATE TABLE IF NOT EXISTS shipments (
+  id INTEGER PRIMARY KEY,
+  date TEXT NOT NULL,
+  name TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK (direction IN ('sale','purchase')),
+  party_id INTEGER REFERENCES parties(id),
+  notes TEXT NOT NULL DEFAULT '',
+  total INTEGER NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE TABLE IF NOT EXISTS shipment_lines (
+  id INTEGER PRIMARY KEY,
+  shipment_id INTEGER NOT NULL REFERENCES shipments(id) ON DELETE CASCADE,
+  item TEXT NOT NULL,
+  pallets TEXT NOT NULL DEFAULT '',
+  qty REAL NOT NULL,
+  price REAL NOT NULL,
+  total INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS truck_movements (
+  id INTEGER PRIMARY KEY,
+  arrival_date TEXT NOT NULL DEFAULT '',
+  driver_name TEXT NOT NULL DEFAULT '',
+  cargo_type TEXT NOT NULL,
+  coordination TEXT NOT NULL DEFAULT '',
+  stage TEXT NOT NULL DEFAULT '' CHECK (stage IN ('','tunnel','sinai_wait','sinai_store','crossing')),
+  notes TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE INDEX IF NOT EXISTS truck_movements_live ON truck_movements(voided, id);
+CREATE TABLE IF NOT EXISTS warehouse_pending (
+  id INTEGER PRIMARY KEY,
+  cargo_type TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE TABLE IF NOT EXISTS custody (
+  id INTEGER PRIMARY KEY,
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('transfer','spend','fee')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  rate REAL,
+  description TEXT NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE TABLE IF NOT EXISTS stock (
+  id INTEGER PRIMARY KEY,
+  date TEXT NOT NULL,
+  item TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL CHECK (kind IN ('in','out')),
+  qty REAL NOT NULL CHECK (qty > 0),
+  notes TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE TABLE IF NOT EXISTS memos (
+  id INTEGER PRIMARY KEY,
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('off_books','third_party')),
+  currency TEXT NOT NULL CHECK (currency IN ('EGP','USD')),
+  amount INTEGER NOT NULL,
+  description TEXT NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE TABLE IF NOT EXISTS audit (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  user_id INTEGER,
+  action TEXT NOT NULL,
+  target TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT ''
+);`;
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  return salt.toString('hex') + ':' + crypto.scryptSync(password, salt, 32).toString('hex');
+}
+function checkPassword(password, stored) {
+  const [salt, hash] = stored.split(':');
+  const test = crypto.scryptSync(password, Buffer.from(salt, 'hex'), 32);
+  return crypto.timingSafeEqual(test, Buffer.from(hash, 'hex'));
+}
+
+function open(file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec(SCHEMA);
+  if (!db.prepare('SELECT 1 FROM users').get()) {
+    const password = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('base64url');
+    db.prepare("INSERT INTO users (username,name,role,pass) VALUES ('admin','المدير','admin',?)").run(hashPassword(password));
+    console.log(`\n=== أول تشغيل ===\nاسم المستخدم: admin\nكلمة السر المؤقتة: ${password}\n(هيطلب منك تغييرها أول دخول)\n`);
+  }
+  return db;
+}
+
+module.exports = { open, hashPassword, checkPassword };
