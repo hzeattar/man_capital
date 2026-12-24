@@ -1,0 +1,12 @@
+version = 1
+
+[services.man-capital]
+start = "node server.js"
+
+[services.man-capital.sqlite_paths]
+"db.js:152:18@b5308fedbde5f8ee4347e9c153728ba12475f4a3632b217453b6b4aaa1cbe764" = "/data/hesabat.db"
+
+[volumes.mc-data]
+service = "man-capital"
+mount_path = "/data"
+size_mb = 512
