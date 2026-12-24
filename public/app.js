@@ -56,11 +56,14 @@ const balance = (c, cur, forParty) => c === 0 ? h('span', null, money(0, cur))
 const letterhead = (extra) => h('div', { class: 'letterhead' }, h('img', { src: '/logo.png', alt: '' }),
   h('div', null, h('b', null, COMPANY), 'تاريخ الطباعة: ' + today(), extra && h('div', null, extra)));
 const wrap = (v) => (Array.isArray(v) ? (v.flat(Infinity).some(Boolean) ? h('div', null, v) : '') : v);
-function table(cols, rows, { rowClass, foot, cls, emptyText = 'لا توجد بيانات بعد' } = {}) {
+function table(cols, rows, { rowClass, foot, cls, emptyText = 'لا توجد بيانات بعد', latest } = {}) {
   if (!rows.length) return h('div', { class: 'tablebox empty' }, emptyText);
+  // الأحدث = آخر حاجة اتضافت (أكبر رقم)، وفي كشف الحساب المترتب بالتاريخ = آخر سطر
+  const live = rows.length > 1 ? rows.filter((r) => !r.voided) : [];
+  const newest = latest === 'last' ? live.at(-1) : live.reduce((a, r) => (typeof r.id === 'number' && !(a?.id > r.id) ? r : a), undefined);
   return h('div', { class: 'tablebox stack' + (cls ? ' ' + cls : '') }, h('table', null,
     h('thead', null, h('tr', null, cols.map((c) => h('th', { class: c.act ? 'act' : null }, c.t)))),
-    h('tbody', null, rows.map((r, i) => h('tr', { class: rowClass?.(r), 'data-id': r.id }, cols.map((c) => h('td', { class: c.num ? 'num' : c.act ? 'act' : null, 'data-label': c.t }, wrap(c.v(r, i))))))),
+    h('tbody', null, rows.map((r, i) => h('tr', { class: [rowClass?.(r), r === newest && 'latest'].filter(Boolean).join(' ') || null, 'data-id': r.id }, cols.map((c) => h('td', { class: c.num ? 'num' : c.act ? 'act' : null, 'data-label': c.t }, wrap(c.v(r, i))))))),
     foot ? h('tfoot', null, h('tr', null, foot.map((f) => h('td', { class: 'num' }, f)))) : null));
 }
 // تابات موحدة لكل الصفحات، وبتفتكر آخر تاب في كل صفحة
@@ -78,13 +81,80 @@ function tabbed(page, tabs) {
   show(activeTabs[page]);
   return h('div', { class: 'tabbed' }, bar, panels);
 }
-function downloadCsv(name, header, rows) {
-  // الحماية من حقن المعادلات لما الملف يتفتح في إكسيل
-  const cell = (v) => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s; return '"' + s.replaceAll('"', '""') + '"'; };
-  const blob = new Blob(['\ufeff' + [header, ...rows].map((r) => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
-  const a = h('a', { href: URL.createObjectURL(blob), download: name + '.csv' });
+// ---------- تصدير ملف إكسيل حقيقي (xlsx) من غير مكتبات ----------
+const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+const crc32 = (bytes) => { let c = 0xffffffff; for (const b of bytes) c = CRC[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+// ملف zip من غير ضغط
+function zip(files) {
+  const enc = new TextEncoder(), parts = [], dir = [];
+  const le = (size, ...fields) => { const v = new DataView(new ArrayBuffer(size)); for (const [at, n, bytes] of fields) v[bytes === 2 ? 'setUint16' : 'setUint32'](at, n, true); return new Uint8Array(v.buffer); };
+  let offset = 0;
+  for (const [name, text] of files) {
+    const n = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const meta = (at) => [[at, 20, 2], [at + 2, 0x800, 2], [at + 10, crc, 4], [at + 14, data.length, 4], [at + 18, data.length, 4], [at + 22, n.length, 2]];
+    parts.push(le(30, [0, 0x04034b50, 4], ...meta(4)), n, data);
+    dir.push(le(46, [0, 0x02014b50, 4], [4, 20, 2], ...meta(6), [42, offset, 4]), n);
+    offset += 30 + n.length + data.length;
+  }
+  const size = dir.reduce((a, b) => a + b.length, 0);
+  return new Blob([...parts, ...dir, le(22, [0, 0x06054b50, 4], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, offset, 4])],
+    { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+const xml = (v) => String(v ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+// النصوص بتتكتب inlineStr فمستحيل تتنفذ كمعادلات
+function worksheet(rows) {
+  const widths = [];
+  const body = rows.map((row, r) => '<row>' + row.map((v, c) => {
+    widths[c] = Math.min(60, Math.max(widths[c] || 10, String(v ?? '').length + 3));
+    const style = r ? 0 : 1;
+    return typeof v === 'number' && Number.isFinite(v) ? `<c s="${r ? 2 : 1}"><v>${v}</v></c>` : `<c s="${style}" t="inlineStr"><is><t xml:space="preserve">${xml(v)}</t></is></c>`;
+  }).join('') + '</row>').join('');
+  return '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+    + '<sheetViews><sheetView workbookViewId="0" rightToLeft="1"><pane ySplit="1" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>'
+    + (widths.length ? '<cols>' + Array.from(widths, (w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w || 10}" customWidth="1"/>`).join('') + '</cols>' : '')
+    + `<sheetData>${body}</sheetData></worksheet>`;
+}
+function workbook(sheets) {
+  const used = new Set();
+  const names = sheets.map(([name]) => { let n = name.replace(/[\[\]:*?/\\]/g, ' ').slice(0, 31); while (used.has(n)) n = n.slice(0, 28) + ' ' + used.size; used.add(n); return n; });
+  const head = '<?xml version="1.0" encoding="UTF-8"?>';
+  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
+  return zip([
+    ['[Content_Types].xml', `${head}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${type}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${type}styles+xml"/>${names.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${type}worksheet+xml"/>`).join('')}</Types>`],
+    ['_rels/.rels', `${head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ['xl/workbook.xml', `${head}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${rel}"><sheets>${names.map((n, i) => `<sheet name="${xml(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels', `${head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${names.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${rel}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${names.length + 1}" Type="${rel}/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml', `${head}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="3"><xf/><xf fontId="1" applyFont="1"/><xf numFmtId="4" applyNumberFormat="1"/></cellXfs></styleSheet>`],
+    ...sheets.map(([, rows], i) => [`xl/worksheets/sheet${i + 1}.xml`, worksheet(rows)]),
+  ]);
+}
+function saveWorkbook(name, sheets) {
+  const a = h('a', { href: URL.createObjectURL(workbook(sheets)), download: name + '.xlsx' });
+  document.body.append(a);
   a.click();
-  URL.revokeObjectURL(a.href);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000); // الموبايل بيتأخر في التحميل
+}
+let collecting = null; // وقت تصدير السجل الكامل بنجمع الأقسام بدل ما ننزل كل واحد لوحده
+function downloadCsv(name, header, rows) {
+  if (collecting) collecting.push([name, [header, ...rows]]);
+  else saveWorkbook(name, [[name, [header, ...rows]]]);
+}
+// كل الأقسام المسموحة للحساب في ملف واحد، كل قسم في ورقة
+async function exportAll(summarySheet) {
+  toast('بنجهز الملف...');
+  collecting = [summarySheet];
+  try {
+    for (const [key, , allowed, render] of PAGES) {
+      if (key === 'summary' || !allowed()) continue;
+      const nodes = [await render()].flat(Infinity);
+      const button = nodes.flatMap((n) => (n?.querySelectorAll ? [...n.querySelectorAll('button')] : [])).find((b) => b.textContent === 'تصدير إكسيل');
+      button?.click();
+    }
+    saveWorkbook('السجل الكامل ' + today(), collecting);
+  } catch (e) { toast(e.message); }
+  collecting = null;
 }
 
 function field(f, value) {
@@ -259,14 +329,14 @@ async function summaryPage() {
   // كل قسم (أولاً، ثانياً...) في تاب لوحده
   const starts = rows.flatMap((r, i) => (r.section ? [i] : []));
   const part = (n) => rows.slice(starts[n], starts[n + 1]);
-  const exportCsv = () => downloadCsv('الملخص العام', ['البند / البيان', 'القيمة', 'ملاحظات وتفاصيل'],
-    rows.map((r) => (r.section ? [r.section, '', ''] : [r.label, r.value, r.note || ''])));
+  const exportFull = () => exportAll(['الملخص العام', [['البند / البيان', 'القيمة', 'ملاحظات وتفاصيل'],
+    ...rows.map((r) => (r.section ? [r.section, '', ''] : [r.label, r.value, r.note || '']))]]);
   return [
     letterhead(),
     head('الملخص العام',
       can('trucks') && h('button', { class: 'ghost', onclick: () => (location.hash = 'trucks') }, 'متابعة حركة الجرارات'),
       h('button', { class: 'ghost', onclick: () => print() }, 'طباعة / PDF'),
-      h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
+      h('button', { class: 'ghost', onclick: exportFull }, 'تصدير السجل كامل')),
     tabbed('summary', [
       ['overview', 'نظرة عامة', sheetSummary(rows.filter((r) => r.key)), 'no-print'],
       ['egp', 'الجنيه', sheetSummary(part(0))],
@@ -340,7 +410,7 @@ async function statementPage(id) {
       const foot = columns.map((c, i) => (c.total ? c.total(rows) : i === 1 ? totalLabel : ''));
       return [
         edit && h('div', { class: 'actions tab-add' }, h('button', { onclick: () => entryForm(page, { kind, party_id: data.party.id, date: today() }) }, '+ إضافة سطر')),
-        table(columns, rows, { foot, emptyText: 'لا توجد سطور' }),
+        table(columns, rows, { foot, emptyText: 'لا توجد سطور', latest: 'last' }),
       ];
     };
     const serial = { t: 'م', num: true, v: (r, i) => r.ref || i + 1 };
@@ -404,7 +474,7 @@ async function statementPage(id) {
       ['ledger', 'كشف تراكمي', () => [E, U].map((b, i) => (b.rows.length ? [h('h3', null, i ? 'بالدولار' : 'بالجنيه'), table([
         dateCol, { t: 'البيان', v: text }, { t: mine ? 'عليك' : 'عليه', num: true, v: (r) => (r.signed > 0 ? money(r.signed) : '') },
         { t: mine ? 'لك' : 'له', num: true, v: (r) => (r.signed < 0 ? money(-r.signed) : '') }, { t: 'الرصيد', num: true, v: (r) => balance(r.balance, null, mine) },
-      ], b.rows)] : null))],
+      ], b.rows, { latest: 'last' })] : null))],
     ].filter(Boolean);
     box.replaceChildren(tabbed('statement', tabs.map(([key, title, content]) => [key, title, content(), key === 'ledger' ? 'no-print' : ''])));
   };

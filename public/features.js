@@ -144,7 +144,9 @@ function explain(a) {
 }
 setPage('audit', () => async () => {
   const rows = await api('/audit');
-  return [head('سجل العمليات (آخر 500)'), table([
+  const exportAudit = () => downloadCsv('سجل العمليات', ['الوقت', 'مين', 'عمل إيه'],
+    rows.map((a) => [new Date(a.at).toLocaleString('ar-EG-u-nu-latn', { dateStyle: 'medium', timeStyle: 'short' }), a.author || '', h('div', null, explain(a)).textContent]));
+  return [head('سجل العمليات (آخر 500)', h('button', { class: 'ghost', onclick: exportAudit }, 'تصدير إكسيل')), table([
     { t: 'الوقت', num: true, v: (a) => new Date(a.at).toLocaleString('ar-EG-u-nu-latn', { dateStyle: 'medium', timeStyle: 'short' }) },
     { t: 'مين', v: (a) => a.author || '—' },
     { t: 'عمل إيه', v: (a) => explain(a) },
