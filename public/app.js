@@ -1,6 +1,6 @@
 'use strict';
 // كل النصوص بتتحط كـ text nodes (مفيش innerHTML) عشان مفيش XSS
-const COMPANY = 'مان كابيتال للإستثمار الزراعي';
+const COMPANY = 'مان كابيتال للتجارة العامة و عموم الاستيراد و التصدير';
 const $app = document.getElementById('app');
 let me = null;
 let parties = [];

@@ -59,17 +59,21 @@ function register(c) {
         SUM(CASE WHEN kind IN ('goods','freight','expense') THEN amount ELSE 0 END) outgoing,
         SUM(CASE WHEN kind='receipt' THEN amount ELSE 0 END) received
       FROM entries WHERE voided IS NULL AND currency='EGP' AND date<>'' GROUP BY month ORDER BY month DESC LIMIT 12`).reverse();
+    const undated = get(`SELECT COUNT(*) count,
+        COALESCE(SUM(CASE WHEN kind IN ('goods','freight','expense') THEN amount ELSE 0 END),0) outgoing,
+        COALESCE(SUM(CASE WHEN kind='receipt' THEN amount ELSE 0 END),0) received
+      FROM entries WHERE voided IS NULL AND currency='EGP' AND date='' AND kind IN ('goods','freight','expense','receipt')`);
     const s = summary();
     const balances = partyBalances().filter((p) => p.balance_egp > 0).sort((a, b) => b.balance_egp - a.balance_egp).slice(0, 6)
       .map((p) => ({ id: p.id, name: p.name, value: p.balance_egp }));
     const egp = { outgoing: s.egp.outgoing, receipt: s.egp.receipt, remaining: s.egp.remaining };
-    return { months, egp, usd_due: s.usd.due_to_us, split: { freight: s.egp.freight, goods: s.egp.goods, expense: s.egp.expense }, balances, trucks: s.trucks.counts };
+    return { months, undated, egp, usd_due: s.usd.due_to_us, split: { freight: s.egp.freight, goods: s.egp.goods, expense: s.egp.expense }, balances, trucks: s.trucks.counts };
   });
 
   // ---------- أرقام حاسبة الأرباح (للمدير فقط) ----------
   route('GET', '/profit', ({ user, url }) => {
     adminOnly(user);
-    const from = url.searchParams.get('from') ? date(url.searchParams.get('from')) : '0000-00-00';
+    const from = url.searchParams.get('from') ? date(url.searchParams.get('from')) : ''; // البنود المستوردة من الإكسيل من غير تاريخ لازم تتحسب
     const to = url.searchParams.get('to') ? date(url.searchParams.get('to')) : '9999-99-99';
     const sum = (sql, ...a) => get(sql, ...a, from, to).t || 0;
     const entry = (kind) => sum("SELECT SUM(amount) t FROM entries WHERE kind=? AND currency='EGP' AND voided IS NULL AND date BETWEEN ? AND ?", kind);

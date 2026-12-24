@@ -130,6 +130,7 @@ function explain(a) {
   const lines = (row, keys) => keys.filter((k) => FIELDS[k] && row[k] !== '' && row[k] !== null && row[k] !== undefined)
     .map((k) => h('div', { class: 'sub' }, `${FIELDS[k]}: ${auditValue(k, row[k], row, table)}`));
   if (a.action === 'restore') return ['استرجع نسخة احتياطية (البيانات كلها اتبدلت بيها)'];
+  if (table.startsWith('import')) return [table === 'import_trucks' ? 'استورد حركة الجرارات من ملف الإكسيل' : 'استورد الحسابات من ملف الإكسيل'];
   if (a.action === 'password') return ['غيّر كلمة السر بتاعته'];
   if (a.action === 'void') return [`ألغى ${what} رقم ${id}`, ...lines(d, Object.keys(d))];
   if (a.action === 'create') return [`أضاف ${what} جديد`, ...lines(d, Object.keys(d))];
@@ -162,7 +163,7 @@ async function restoreBackup(file) {
 }
 setPage('users', (original) => async () => {
   const nodes = await original();
-  const input = h('input', { type: 'file', accept: '.db', onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restoreBackup(f).catch((x) => toast(x.message)); } });
+  const input = h('input', { type: 'file', onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restoreBackup(f).catch((x) => toast(x.message)); } });
   input.hidden = true;
   nodes[0].append(h('button', { type: 'button', class: 'ghost', onclick: () => input.click() }, 'استرجاع نسخة'), input);
   return nodes;
@@ -195,9 +196,10 @@ function routeBlock(t) {
   const stops = [['منتظر نفق', t.tunnel_wait], ['منتظر التعتيق', t.sinai_wait], ['مخزن أبناء سيناء', t.sinai_store], ['تم التعتيق في المعبر', t.crossing]];
   return panel('الجرارات على خط السير', h('ol', { class: 'route' }, stops.map(([label, n]) => h('li', { class: n ? 'has' : null }, h('b', null, n || 0), label))));
 }
-function monthlyBlock(months) {
+function monthlyBlock(months, undated) {
+  const missing = undated?.count ? h('p', { class: 'sub' }, `${undated.count} حركة من غير تاريخ مش ظاهرة في الرسم: صادر ${whole(undated.outgoing)} ووارد ${whole(undated.received)} ج.م. اكتب تاريخها عشان تظهر.`) : null;
   const shown = months.slice(-6);
-  if (!shown.length) return panel('الصادر والوارد شهرياً', nothing('لسه مفيش حركات بتاريخ'));
+  if (!shown.length) return panel('الصادر والوارد شهرياً', nothing('لسه مفيش حركات بتاريخ'), missing);
   const top = niceMax(Math.max(100, ...shown.flatMap((m) => [m.outgoing, m.received])));
   const full = (m) => `${monthName(m.month)} ${m.month.slice(0, 4)}`;
   const lines = [1, 0.75, 0.5, 0.25].map((f) => sized(h('div', { class: 'grid-line' }, h('span', null, compact(top * f))), 'top', (1 - f) * 100));
@@ -208,7 +210,7 @@ function monthlyBlock(months) {
     h('thead', null, h('tr', null, ['الشهر', 'الصادر', 'الوارد'].map((t) => h('th', null, t)))),
     h('tbody', null, shown.map((m) => h('tr', null, h('td', null, full(m)), h('td', null, whole(m.outgoing)), h('td', null, whole(m.received)))))));
   return panel('الصادر والوارد شهرياً (جنيه)', h('div', { class: 'legend' }, h('span', null, 'الصادر'), h('span', { class: 's2' }, 'الوارد')),
-    h('div', { class: 'plot' }, lines, cols), h('div', { class: 'xaxis' }, shown.map((m) => h('span', null, monthName(m.month)))), figures);
+    h('div', { class: 'plot' }, lines, cols), h('div', { class: 'xaxis' }, shown.map((m) => h('span', null, monthName(m.month)))), missing, figures);
 }
 function splitBlock(split) {
   const parts = [['فواتير البضائع', split.goods, 's1'], ['النولون والبياتات', split.freight, 's2'], ['المصروفات النثرية', split.expense, 's3']];
@@ -227,7 +229,7 @@ function debtBlock(balances) {
 setPage('summary', (original) => async () => {
   const [content, d] = await Promise.all([original(), api('/charts')]);
   const dash = h('div', { class: 'dash' }, dueBlock(d.egp, d.usd_due), routeBlock(d.trucks),
-    h('div', { class: 'dash-grid' }, monthlyBlock(d.months), debtBlock(d.balances)), splitBlock(d.split));
+    h('div', { class: 'dash-grid' }, monthlyBlock(d.months, d.undated), debtBlock(d.balances)), splitBlock(d.split));
   content.splice(content.length - 1, 0, dash);
   return content;
 });
@@ -260,6 +262,7 @@ async function profitPage() {
     const net = income - cost;
     const fmt = (v) => money(Math.round(v * 100), 'EGP');
     result.replaceChildren(needRate ? h('p', { class: 'err' }, 'اكتب سعر الدولار عشان مبالغ الدولار تدخل في الحسبة') : '',
+      income > 0 && !extra && !Number(inputs.purchase.value) && !Number(inputs.usd_imports.value) ? h('p', { class: 'err' }, 'مفيش تكلفة بضاعة مسجلة، فالربح ده أعلى من الحقيقي. اكتبها في «تكاليف تانية».') : '',
       h('div', { class: 'cards' }, card('إجمالي الإيرادات', fmt(income)), card('إجمالي التكاليف', fmt(cost))),
       h('div', { class: 'net ' + (net < 0 ? 'loss' : 'gain') }, h('span', null, net < 0 ? 'صافي الخسارة' : 'صافي الربح'), h('b', null, fmt(Math.abs(net))),
         income > 0 && h('span', null, `هامش ${((net / income) * 100).toFixed(1)}%`)));
@@ -273,7 +276,9 @@ async function profitPage() {
   const side = (s, title) => h('section', { class: 'chart' }, h('h3', null, title), PROFIT_LINES.filter((l) => l[2] === s).map(line));
   const revenue = side('in', 'الإيرادات'), costs = side('out', 'التكاليف');
   costs.append(h('div', { class: 'profit-line' }, h('label', null, 'تكاليف تانية مش متسجلة (جنيه)'), other));
+  const range = h('p', { class: 'sub' });
   const load = async () => {
+    range.textContent = from.value || to.value ? 'البنود اللي من غير تاريخ مش داخلة في الفترة المحددة. امسح التاريخين عشان تحسب الكل.' : '';
     const d = await api(`/profit?from=${from.value}&to=${to.value}`);
     for (const [key] of PROFIT_LINES) inputs[key].value = d[key] / 100;
     calc();
@@ -287,6 +292,7 @@ async function profitPage() {
   return [head('حاسبة صافي الأرباح'),
     h('p', { class: 'note' }, 'الأرقام جاية من السيستم. علّم على البنود اللي بتدخل في الربح، وتقدر تغيّر أي رقم للتجربة من غير ما يتغير حاجة في الحسابات.'),
     h('div', { class: 'filters' }, h('label', null, 'من تاريخ', from), h('label', null, 'إلى تاريخ', to), h('label', null, 'سعر الدولار بالجنيه', rate)),
+    range,
     result, h('div', { class: 'charts' }, revenue, costs)];
 }
 PAGES.splice(PAGES.findIndex((p) => p[0] === 'users'), 0, ['profit', 'حاسبة الأرباح', () => me.role === 'admin', profitPage, 'الإدارة']);

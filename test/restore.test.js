@@ -51,3 +51,17 @@ test('استرجاع النسخة الاحتياطية', async (t) => {
   assert.ok(fs.readdirSync(dir).some((f) => f.startsWith('new.db.before-restore-')));
   assert.ok(!fs.readdirSync(dir).some((f) => f.startsWith('new.db.restore-')));
 });
+
+test('البنود من غير تاريخ بتتحسب في الأرباح وبتتذكر جنب الرسم', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hesabat-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const call = await start(t, dir, 'u.db');
+  await call('POST', '/password', { current: 'temp-pass-123', next: 'new-pass-456' });
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(dir, 'u.db')); // الاستيراد من الإكسيل بيكتب تاريخ فاضي
+  db.exec("INSERT INTO entries (date,kind,currency,amount,description,created_by) VALUES ('','goods','EGP',5000,'x',1)");
+  db.close();
+  assert.equal((await call('GET', '/profit?from=&to=')).goods, 5000);
+  assert.equal((await call('GET', '/profit?from=2026-01-01')).goods, 0);
+  assert.equal((await call('GET', '/charts')).undated.outgoing, 5000);
+});
