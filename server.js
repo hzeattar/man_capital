@@ -305,7 +305,10 @@ function createApp(dbFile) {
   route('POST', '/login', ({ body, res, req }) => {
     const username = str(body.username, 'اسم المستخدم', { required: true, max: 50 });
     // ورا بروكسي الاستضافة كل الزوار ليهم نفس العنوان، فبناخد العنوان الحقيقي من الهيدر
-    const ip = (process.env.TRUST_PROXY === '1' && (req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',').pop().trim())) || req.socket.remoteAddress;
+    // cf-connecting-ip بنصدقه بس لو الاستضافة ورا Cloudflare، غير كده أي حد يقدر يزوره
+    const trust = process.env.TRUST_PROXY;
+    const ip = (trust === 'cloudflare' && req.headers['cf-connecting-ip'])
+      || (trust && String(req.headers['x-forwarded-for'] || '').split(',').pop().trim()) || req.socket.remoteAddress;
     const key = ip + '|' + username.toLowerCase();
     if (attempts.size > 5000) for (const [k, v] of attempts) if (v.until < Date.now()) attempts.delete(k);
     const a = attempts.get(key);
