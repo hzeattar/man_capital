@@ -1,6 +1,7 @@
 'use strict';
 // سيستم الحسابات — سيرفر Node بدون أي مكتبات خارجية
 const http = require('node:http');
+const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -299,7 +300,7 @@ function createApp(dbFile) {
 
   // ---------- المسارات ----------
   const routes = [];
-  const route = (method, pattern, handler) => routes.push({ method, re: new RegExp('^/api' + pattern + '$'), handler });
+  const route = (method, pattern, handler, rawLimit) => routes.push({ method, re: new RegExp('^/api' + pattern + '$'), handler, rawLimit });
 
   const attempts = new Map(); // حماية من تخمين كلمة السر
   route('POST', '/login', ({ body, res, req }) => {
@@ -573,6 +574,50 @@ function createApp(dbFile) {
     res.end(data);
   });
 
+  // استرجاع نسخة احتياطية: بيبدل البيانات كلها، وبياخد نسخة من الحالية الأول
+  route('POST', '/restore', ({ user, body }) => {
+    adminOnly(user);
+    if (body.subarray(0, 16).toString() !== 'SQLite format 3\0') fail(400, 'الملف ده مش نسخة احتياطية من السيستم');
+    const stamp = new Date().toISOString().replace(/\D/g, '').slice(0, 14) + '-' + crypto.randomBytes(2).toString('hex');
+    const tmp = `${dbFile}.restore-${stamp}`;
+    const quoted = (f) => `'${f.replaceAll("'", "''")}'`;
+    fs.writeFileSync(tmp, body);
+    try {
+      try {
+        const src = new DatabaseSync(tmp, { readOnly: true });
+        try {
+          if (src.prepare('PRAGMA integrity_check').get().integrity_check !== 'ok') throw new Error('corrupt');
+          if (!src.prepare("SELECT 1 FROM users WHERE role='admin' AND active=1").get()) throw new Error('no admin');
+          src.prepare('SELECT 1 FROM parties, entries LIMIT 1').get();
+        } finally { src.close(); }
+        open(tmp).close(); // يرقي النسخ القديمة لنفس شكل القاعدة الحالية
+      } catch { fail(400, 'النسخة دي تالفة أو ناقصة، مفيش حاجة اتغيرت'); }
+      db.exec(`VACUUM INTO ${quoted(`${dbFile}.before-restore-${stamp}`)}`);
+      const tables = all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").map((t) => t.name);
+      const counts = {};
+      db.exec('PRAGMA foreign_keys = OFF');
+      db.exec(`ATTACH DATABASE ${quoted(tmp)} AS src`);
+      try {
+        tx(() => {
+          for (const t of tables) {
+            run(`DELETE FROM main.${t}`);
+            if (t === 'sessions') continue; // الكل يدخل من جديد
+            const cols = all(`PRAGMA main.table_info(${t})`).map((c) => c.name).join(',');
+            counts[t] = Number(run(`INSERT INTO main.${t} (${cols}) SELECT ${cols} FROM src.${t}`).changes);
+          }
+          if (all('PRAGMA main.foreign_key_check').length) fail(400, 'النسخة دي فيها بيانات مش مترابطة، مفيش حاجة اتغيرت');
+          insert('audit', { at: new Date().toISOString(), user_id: null, action: 'restore', target: 'database', detail: '' });
+        });
+      } finally {
+        db.exec('DETACH DATABASE src');
+        db.exec('PRAGMA foreign_keys = ON');
+      }
+      return { counts };
+    } finally {
+      for (const f of [tmp, tmp + '-wal', tmp + '-shm']) fs.rmSync(f, { force: true });
+    }
+  }, 20_000_000);
+
   features.register({ route, all, get, insert, update, need, adminOnly, can, fail, str, date, positiveCents, log, statement, summary, partyBalances, truckSummary, sectionOf });
 
   // ---------- الخادم ----------
@@ -583,10 +628,11 @@ function createApp(dbFile) {
     ...Object.fromEntries(['arabic-400', 'arabic-600', 'latin-400', 'latin-600'].map((f) => [`/plex-${f}.woff2`, [`plex-${f}.woff2`, 'font/woff2']])),
   };
   const sha = (t) => crypto.createHash('sha256').update(t).digest('hex');
-  const readBody = (req) => new Promise((resolve, reject) => {
+  const readBody = (req, rawLimit) => new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', (c) => { size += c.length; if (size > 200_000) { reject(new HttpError(413, 'الطلب كبير')); req.destroy(); } else chunks.push(c); });
+    req.on('data', (c) => { size += c.length; if (size > (rawLimit || 200_000)) { reject(new HttpError(413, 'الطلب كبير')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
+      if (rawLimit) return resolve(Buffer.concat(chunks));
       try { const v = chunks.length ? JSON.parse(Buffer.concat(chunks)) : {}; resolve(v && typeof v === 'object' ? v : {}); } catch { reject(new HttpError(400, 'طلب غير صالح')); }
     });
   });
@@ -619,7 +665,7 @@ function createApp(dbFile) {
         user.perms = JSON.parse(user.perms);
         if (user.must_change && !['/api/me', '/api/password', '/api/logout'].includes(url.pathname)) fail(403, 'غير كلمة السر الأول');
       }
-      const body = req.method === 'GET' ? {} : await readBody(req);
+      const body = req.method === 'GET' ? {} : await readBody(req, user?.role === 'admin' ? r.rawLimit : 0);
       const result = await r.handler({ req, res, url, user, body, token, id: match[1] ? Number(match[1]) : null });
       if (!res.writableEnded) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(result)); }
     } catch (e) {

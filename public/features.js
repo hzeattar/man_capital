@@ -129,6 +129,7 @@ function explain(a) {
   const what = TARGETS[table] || table;
   const lines = (row, keys) => keys.filter((k) => FIELDS[k] && row[k] !== '' && row[k] !== null && row[k] !== undefined)
     .map((k) => h('div', { class: 'sub' }, `${FIELDS[k]}: ${auditValue(k, row[k], row, table)}`));
+  if (a.action === 'restore') return ['استرجع نسخة احتياطية (البيانات كلها اتبدلت بيها)'];
   if (a.action === 'password') return ['غيّر كلمة السر بتاعته'];
   if (a.action === 'void') return [`ألغى ${what} رقم ${id}`, ...lines(d, Object.keys(d))];
   if (a.action === 'create') return [`أضاف ${what} جديد`, ...lines(d, Object.keys(d))];
@@ -147,6 +148,24 @@ setPage('audit', () => async () => {
     { t: 'مين', v: (a) => a.author || '—' },
     { t: 'عمل إيه', v: (a) => explain(a) },
   ], rows)];
+});
+
+// ---------- استرجاع نسخة احتياطية ----------
+async function restoreBackup(file) {
+  if (!confirm(`هيتم استبدال كل البيانات اللي على السيستم ببيانات الملف «${file.name}»، وكلمات السر هترجع زي ما كانت فيه. متأكد؟`)) return;
+  const res = await fetch('/api/restore', { method: 'POST', headers: { 'X-App': '1', 'Content-Type': 'application/octet-stream' }, body: file });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return toast(data.error || 'حصل خطأ');
+  const c = data.counts;
+  alert(`تم نقل البيانات: ${c.entries} حركة حساب، ${c.parties} طرف، ${c.truck_movements} حركة جرار، ${c.users} حساب.\nادخل تاني باسم المستخدم وكلمة السر اللي كانوا في النسخة.`);
+  location.reload();
+}
+setPage('users', (original) => async () => {
+  const nodes = await original();
+  const input = h('input', { type: 'file', accept: '.db', onchange: (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) restoreBackup(f).catch((x) => toast(x.message)); } });
+  input.hidden = true;
+  nodes[0].append(h('button', { type: 'button', class: 'ghost', onclick: () => input.click() }, 'استرجاع نسخة'), input);
+  return nodes;
 });
 
 // ---------- لوحة المتابعة ----------
