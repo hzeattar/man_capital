@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { open, hashPassword, checkPassword } = require('./db');
+const features = require('./features');
 
 const SECTIONS = ['parties', 'goods', 'freight', 'expenses', 'money', 'usd', 'trucks', 'custody', 'stock', 'memos', 'reports'];
 const SESSION_MS = 12 * 3600 * 1000;
@@ -93,7 +94,7 @@ function createApp(dbFile) {
   // ---------- الأرصدة وكشف الحساب ----------
   function ledger(partyId, currency) {
     const rows = all(
-      `SELECT id,date,kind,amount,description,notes,method FROM entries WHERE party_id=? AND currency=? AND voided IS NULL`, partyId, currency,
+      `SELECT id,date,kind,amount,description,notes,method,ref,currency,party_id FROM entries WHERE party_id=? AND currency=? AND voided IS NULL`, partyId, currency,
     ).map((e) => ({ ...e, signed: SIGN[e.kind] * e.amount }));
     if (currency === 'USD') {
       for (const s of all('SELECT * FROM shipments WHERE party_id=? AND voided IS NULL', partyId)) {
@@ -169,8 +170,8 @@ function createApp(dbFile) {
   // ---------- الحركات المسجلة ----------
   const parseEntry = (b) => {
     const row = {
-      date: date(b.date), kind: oneOf(b.kind, Object.keys(SIGN), 'النوع'), currency: oneOf(b.currency || 'EGP', ['EGP', 'USD'], 'العملة'),
-      amount: positiveCents(b.amount, 'المبلغ'), party_id: partyRef(b.party_id), description: str(b.description, 'البيان', { required: true }),
+      date: b.date ? date(b.date) : '', ref: str(b.ref, 'رقم البند', { max: 20 }), kind: oneOf(b.kind, Object.keys(SIGN), 'النوع'), currency: oneOf(b.currency || 'EGP', ['EGP', 'USD'], 'العملة'),
+      amount: positiveCents(b.amount, 'المبلغ'), party_id: partyRef(b.party_id), description: str(b.description, 'البيان', { required: true, max: 1000 }),
       notes: str(b.notes, 'الملاحظات'), internal: str(b.internal, 'ملاحظة داخلية'), method: str(b.method, 'طريقة الدفع', { max: 50 }),
     };
     if (row.currency === 'USD' && !['receipt', 'paid'].includes(row.kind)) fail(400, 'الدولار: تحصيل أو سداد فقط، والبضاعة تتسجل كجرار');
@@ -179,10 +180,11 @@ function createApp(dbFile) {
 
   const parseShipment = (b) => {
     if (!Array.isArray(b.lines) || !b.lines.length || b.lines.length > 200) fail(400, 'أضف صنف واحد على الأقل');
-    const lines = b.lines.map((l) => {
+    const lines = b.lines.map((raw) => {
+      const l = raw || {};
       const qty = num(l.qty, 'الكمية'), price = num(l.price, 'السعر');
       if (qty <= 0 || price <= 0) fail(400, 'الكمية والسعر لازم أكبر من صفر');
-      return { item: str(l.item, 'الصنف', { required: true }), pallets: str(l.pallets, 'البالتات', { max: 100 }), qty, price, total: Math.round(qty * price * 100) };
+      return { item: str(l.item, 'الصنف', { required: true }), pallets: str(l.pallets, 'البالتات', { max: 100 }), qty, price, total: Math.round(Number((qty * price * 100).toFixed(6))) };
     });
     return { lines, head: { date: date(b.date), name: str(b.name, 'اسم الجرار', { required: true, max: 200 }), direction: oneOf(b.direction, ['sale', 'purchase'], 'النوع'),
       party_id: partyRef(b.party_id), notes: str(b.notes, 'الملاحظات'), total: lines.reduce((t, l) => t + l.total, 0) } };
@@ -200,7 +202,7 @@ function createApp(dbFile) {
     cargo_type: str(b.cargo_type, 'بيان الحمولة', { required: true, max: 300 }),
     notes: str(b.notes, 'الملاحظات', { max: 1000 }),
   });
-  const decorateTruck = (t) => ({ ...t, ...TRUCK_STAGE_INFO[t.stage || ''] });
+  const decorateTruck = (t) => ({ ...t, ...TRUCK_STAGE_INFO[t.stage || ''], waiting: features.durations(t) });
 
   // جداول بسيطة: عهدة، مخزن، بنود خارج الحسبة
   const SIMPLE = {
@@ -212,6 +214,75 @@ function createApp(dbFile) {
       amount: cents(b.amount, 'المبلغ'), description: str(b.description, 'البيان', { required: true }) }),
   };
   const checkStock = () => { if (stockBalances().some((s) => s.qty < 0)) fail(400, 'الرصيد في المخزن لا يكفي'); };
+
+  // ---------- البحث الشامل ----------
+  // توحيد الكتابة العربية: الهمزات والتاء المربوطة والياء والتشكيل والأرقام الهندي
+  const fold = (v) => String(v ?? '').toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '').replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 0x660).replaceAll('٫', '.').replace(/(\d)[,٬](?=\d{3})/g, '$1');
+
+  // كل حساب بيدور بس في اللي مسموحله يشوفه
+  function search(user, q) {
+    const words = fold(q).split(/\s+/).filter(Boolean);
+    const groups = [];
+    if (!words.length) return { groups };
+    const add = (key, title, rows, text, shape) => {
+      const found = rows.filter((r) => { const hay = fold(text(r).join(' | ')); return words.every((w) => hay.includes(w)); });
+      if (found.length) groups.push({ key, title, total: found.length, rows: found.slice(0, 100).map(shape) });
+    };
+    const money = (c) => (c / 100).toFixed(2);
+    const KIND = { goods: 'فاتورة بضاعة', freight: 'نولون بياتة', expense: 'مصروف إيجار', receipt: 'تحصيل وارد', paid: 'سداد', purchase: 'مشتريات' };
+
+    if (user.role === 'party') {
+      const st = statement(user.party_id);
+      const rows = [...st.EGP.rows, ...st.USD.rows.map((r) => ({ ...r, currency: 'USD' }))];
+      add('mine', 'كشف حسابي', rows,
+        (r) => [r.description, r.notes, r.method, r.ref, r.date, money(r.amount), KIND[r.kind], ...(r.lines || []).map((l) => l.item)],
+        (r) => ({ id: r.id, page: 'mine', tab: r.currency === 'USD' ? 'usd' : ({ receipt: 'money', paid: 'money' })[r.kind] || r.kind,
+          title: r.description, sub: r.notes, date: r.date, amount: r.amount, currency: r.currency || 'EGP' }));
+      return { groups };
+    }
+
+    if (can(user, 'parties')) add('parties', 'العملاء والموردين', all('SELECT * FROM parties ORDER BY name'),
+      (p) => [p.name, p.phone, p.notes],
+      (p) => ({ id: p.id, page: can(user, 'reports') ? 'statement/' + p.id : 'parties', title: p.name, sub: [p.phone, p.notes].filter(Boolean).join('، ') }));
+
+    const entries = all('SELECT e.*, p.name party FROM entries e LEFT JOIN parties p ON p.id=e.party_id WHERE e.voided IS NULL ORDER BY e.date DESC, e.id DESC')
+      .filter((e) => can(user, sectionOf(e.kind, e.currency)));
+    const pageOf = (e) => e.currency === 'USD' ? 'usdpay' : ({ goods: 'goods', purchase: 'goods', freight: 'freight', expense: 'expenses', receipt: 'money', paid: 'money' })[e.kind];
+    add('entries', 'الحركات والفواتير', entries,
+      (e) => [e.description, e.notes, e.internal, e.method, e.ref, e.date, e.party, money(e.amount), KIND[e.kind]],
+      (e) => ({ id: e.id, page: pageOf(e), title: e.description, sub: [KIND[e.kind], e.party, e.notes].filter(Boolean).join('، '), date: e.date, amount: e.amount, currency: e.currency }));
+
+    if (can(user, 'usd')) {
+      const lines = all('SELECT * FROM shipment_lines');
+      add('shipments', 'جرارات الدولار', all('SELECT s.*, p.name party FROM shipments s LEFT JOIN parties p ON p.id=s.party_id WHERE s.voided IS NULL')
+        .map((s) => ({ ...s, lines: lines.filter((l) => l.shipment_id === s.id) })),
+      (s) => [s.name, s.notes, s.party, s.date, money(s.total), ...s.lines.flatMap((l) => [l.item, l.pallets])],
+      (s) => ({ id: s.id, page: 'shipments', title: s.name, sub: s.lines.map((l) => l.item).join('، '), date: s.date, amount: s.total, currency: 'USD' }));
+    }
+
+    if (can(user, 'trucks')) {
+      add('trucks', 'حركة الجرارات', all('SELECT * FROM truck_movements WHERE voided IS NULL ORDER BY id').map(decorateTruck),
+        (t) => [t.cargo_type, t.driver_name, t.coordination, t.current, t.notes, t.arrival_date],
+        (t) => ({ id: t.id, page: 'trucks', tab: 'moves', title: t.cargo_type, sub: [t.current, t.coordination, t.driver_name].filter(Boolean).join('، '), date: t.arrival_date }));
+      add('warehouse', 'مخزن تحت الإنشاء', all('SELECT * FROM warehouse_pending WHERE voided IS NULL ORDER BY id'),
+        (w) => [w.cargo_type, w.notes],
+        (w) => ({ id: w.id, page: 'trucks', tab: 'warehouse', title: w.cargo_type, sub: w.notes }));
+    }
+
+    const table = (name) => (can(user, name) ? all(`SELECT * FROM ${name} WHERE voided IS NULL ORDER BY date DESC, id DESC`) : []);
+    add('custody', 'عهدة الاستيراد', table('custody'), (r) => [r.description, r.date, money(r.amount)],
+      (r) => ({ id: r.id, page: 'custody', title: r.description, date: r.date, amount: r.amount, currency: 'EGP' }));
+    add('stock', 'المخزن', table('stock'), (r) => [r.item, r.unit, r.notes, r.date],
+      (r) => ({ id: r.id, page: 'stock', tab: 'moves', title: r.item, sub: [r.kind === 'in' ? 'وارد' : 'منصرف', r.qty + ' ' + r.unit, r.notes].filter(Boolean).join('، '), date: r.date }));
+    add('memos', 'خارج الحسبة', table('memos'), (r) => [r.description, r.date, money(r.amount)],
+      (r) => ({ id: r.id, page: 'memos', title: r.description, date: r.date, amount: r.amount, currency: r.currency }));
+
+    if (user.role === 'admin') add('users', 'المستخدمين', all('SELECT id,name,username FROM users ORDER BY id'),
+      (u) => [u.name, u.username], (u) => ({ id: u.id, page: 'users', title: u.name, sub: u.username }));
+    return { groups };
+  }
 
   // ---------- المستخدمين ----------
   const publicUser = (u) => ({ id: u.id, username: u.username, name: u.name, role: u.role, perms: typeof u.perms === 'string' ? JSON.parse(u.perms) : u.perms,
@@ -233,7 +304,10 @@ function createApp(dbFile) {
   const attempts = new Map(); // حماية من تخمين كلمة السر
   route('POST', '/login', ({ body, res, req }) => {
     const username = str(body.username, 'اسم المستخدم', { required: true, max: 50 });
-    const key = req.socket.remoteAddress + '|' + username.toLowerCase();
+    // ورا بروكسي الاستضافة كل الزوار ليهم نفس العنوان، فبناخد العنوان الحقيقي من الهيدر
+    const ip = (process.env.TRUST_PROXY === '1' && (req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',').pop().trim())) || req.socket.remoteAddress;
+    const key = ip + '|' + username.toLowerCase();
+    if (attempts.size > 5000) for (const [k, v] of attempts) if (v.until < Date.now()) attempts.delete(k);
     const a = attempts.get(key);
     if (a && a.count >= 5 && a.until > Date.now()) fail(429, 'محاولات كتير، استنى 15 دقيقة');
     const u = get('SELECT * FROM users WHERE username=? AND active=1', username);
@@ -306,9 +380,10 @@ function createApp(dbFile) {
     need(user, 'reports');
     return statement(id, url.searchParams.get('from'), url.searchParams.get('to'));
   });
+  route('GET', '/search', ({ user, url }) => search(user, (url.searchParams.get('q') || '').slice(0, 100)));
   route('GET', '/summary', ({ user }) => { need(user, 'reports'); return summary(); });
 
-  route('GET', '/entries', ({ user }) => all(
+  route('GET', '/entries', ({ user }) => user.role === 'party' ? fail(403, 'ليس لديك صلاحية') : all(
     `SELECT e.*, p.name party, u.name author FROM entries e LEFT JOIN parties p ON p.id=e.party_id JOIN users u ON u.id=e.created_by ORDER BY e.date DESC, e.id DESC`,
   ).filter((e) => can(user, sectionOf(e.kind, e.currency))));
   route('POST', '/entries', ({ user, body }) => {
@@ -391,7 +466,7 @@ function createApp(dbFile) {
   route('POST', '/trucks/movements', ({ user, body }) => {
     need(user, 'trucks', 'edit');
     const row = parseTruckMovement(body);
-    const id = insert('truck_movements', { ...row, created_by: user.id });
+    const id = insert('truck_movements', { ...row, ...features.moveStage(null, row.stage), created_by: user.id });
     log(user, 'create', 'truck_movements:' + id, row);
     return { id };
   });
@@ -399,7 +474,7 @@ function createApp(dbFile) {
     need(user, 'trucks', 'edit');
     const before = live('truck_movements', id);
     const row = parseTruckMovement(body);
-    update('truck_movements', id, row);
+    update('truck_movements', id, { ...row, ...features.moveStage(before, row.stage) });
     log(user, 'update', 'truck_movements:' + id, { before, after: row });
     return {};
   });
@@ -474,6 +549,7 @@ function createApp(dbFile) {
     existing('users', id);
     const row = parseUser(body);
     if (id === user.id && (row.role !== 'admin' || !row.active)) fail(400, 'مينفعش توقف أو تنزل صلاحيات حسابك');
+    if (id === user.id && body.password) fail(400, 'غير كلمة سرك من «كلمة السر» في القائمة');
     if (body.password) Object.assign(row, { pass: hashPassword(password(body.password)), must_change: 1 });
     unique(() => update('users', id, row));
     if (id !== user.id) run('DELETE FROM sessions WHERE user_id=?', id); // التغيير يسري فوراً
@@ -494,8 +570,15 @@ function createApp(dbFile) {
     res.end(data);
   });
 
+  features.register({ route, all, get, insert, update, need, adminOnly, can, fail, str, date, positiveCents, log, statement, summary, partyBalances, truckSummary, sectionOf });
+
   // ---------- الخادم ----------
-  const STATIC = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
+  const STATIC = {
+    '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'],
+    '/features.js': ['features.js', 'text/javascript; charset=utf-8'],
+    '/logo.png': ['logo.png', 'image/png'], '/icon.png': ['icon.png', 'image/png'],
+    ...Object.fromEntries(['arabic-400', 'arabic-600', 'latin-400', 'latin-600'].map((f) => [`/plex-${f}.woff2`, [`plex-${f}.woff2`, 'font/woff2']])),
+  };
   const sha = (t) => crypto.createHash('sha256').update(t).digest('hex');
   const readBody = (req) => new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
@@ -509,12 +592,14 @@ function createApp(dbFile) {
     res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    if (process.env.SECURE_COOKIE === '1') res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    if (process.env.DEMO === '1') res.setHeader('X-Demo', '1');
     try {
       const url = new URL(req.url, 'http://x');
       if (!url.pathname.startsWith('/api/')) {
         const f = STATIC[url.pathname];
         if (!f) { res.writeHead(404); return res.end('404'); }
-        res.writeHead(200, { 'Content-Type': f[1] + '; charset=utf-8', 'Cache-Control': 'no-cache' });
+        res.writeHead(200, { 'Content-Type': f[1], 'Cache-Control': 'no-cache' });
         return res.end(fs.readFileSync(path.join(__dirname, 'public', f[0])));
       }
       res.setHeader('Cache-Control', 'no-store');
@@ -532,7 +617,7 @@ function createApp(dbFile) {
         if (user.must_change && !['/api/me', '/api/password', '/api/logout'].includes(url.pathname)) fail(403, 'غير كلمة السر الأول');
       }
       const body = req.method === 'GET' ? {} : await readBody(req);
-      const result = r.handler({ req, res, url, user, body, token, id: match[1] ? Number(match[1]) : null });
+      const result = await r.handler({ req, res, url, user, body, token, id: match[1] ? Number(match[1]) : null });
       if (!res.writableEnded) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(result)); }
     } catch (e) {
       const status = e.status || 500;
@@ -548,8 +633,15 @@ function createApp(dbFile) {
 module.exports = { createApp };
 
 if (require.main === module) {
+  const envFile = path.join(__dirname, '.env');
+  if (fs.existsSync(envFile)) process.loadEnvFile(envFile);
   const file = process.env.DB_FILE || path.join(__dirname, 'data', 'hesabat.db');
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '127.0.0.1';
-  createApp(file).listen(port, host, () => console.log(`السيستم شغال: http://localhost:${port}`));
+  const server = createApp(file);
+  server.on('error', (e) => {
+    console.error(e.code === 'EADDRINUSE' ? `Port ${port} is busy. The system is probably already running: close the old window first.` : e.message);
+    process.exit(1);
+  });
+  server.listen(port, host, () => console.log(`Running: http://localhost:${port}  (keep this window open)`));
 }

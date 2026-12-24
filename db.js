@@ -80,6 +80,16 @@ CREATE TABLE IF NOT EXISTS truck_movements (
   voided TEXT
 );
 CREATE INDEX IF NOT EXISTS truck_movements_live ON truck_movements(voided, id);
+CREATE TABLE IF NOT EXISTS truck_expenses (
+  id INTEGER PRIMARY KEY,
+  truck_id INTEGER NOT NULL REFERENCES truck_movements(id),
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('road','scales','other')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  note TEXT NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
 CREATE TABLE IF NOT EXISTS warehouse_pending (
   id INTEGER PRIMARY KEY,
   cargo_type TEXT NOT NULL,
@@ -141,10 +151,18 @@ function open(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec(SCHEMA);
+  // ترقية القواعد القديمة: رقم البند زي عمود «م» في الإكسيل
+  if (!db.prepare('PRAGMA table_info(entries)').all().some((c) => c.name === 'ref')) db.exec("ALTER TABLE entries ADD COLUMN ref TEXT NOT NULL DEFAULT ''");
+  // مدة انتظار الجرارات: الجرارات القديمة العداد بتاعها بيبدأ من وقت الترقية
+  if (!db.prepare('PRAGMA table_info(truck_movements)').all().some((c) => c.name === 'stage_since')) {
+    db.exec("ALTER TABLE truck_movements ADD COLUMN stage_since TEXT NOT NULL DEFAULT ''");
+    db.exec("ALTER TABLE truck_movements ADD COLUMN stage_times TEXT NOT NULL DEFAULT '{}'");
+    db.prepare("UPDATE truck_movements SET stage_since=? WHERE stage IN ('tunnel','sinai_wait','sinai_store')").run(new Date().toISOString());
+  }
   if (!db.prepare('SELECT 1 FROM users').get()) {
     const password = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('base64url');
     db.prepare("INSERT INTO users (username,name,role,pass) VALUES ('admin','المدير','admin',?)").run(hashPassword(password));
-    console.log(`\n=== أول تشغيل ===\nاسم المستخدم: admin\nكلمة السر المؤقتة: ${password}\n(هيطلب منك تغييرها أول دخول)\n`);
+    console.log(process.env.ADMIN_PASSWORD ? '\nFirst run: user "admin" created with the password in the .env file.\n' : `\nFirst run\n  user: admin\n  password: ${password}\n`);
   }
   return db;
 }
