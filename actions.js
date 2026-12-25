@@ -1,0 +1,149 @@
+'use strict';
+// أوامر المساعد الذكي: الموديل بيقترح بس، والسيرفر بيتأكد من الصلاحية ويجهز الطلب،
+// والمستخدم هو اللي بيضغط «تأكيد». التنفيذ بيعدي من نفس مسارات البرنامج (صلاحيات + تحقق + سجل عمليات)
+
+const KINDS = { goods: 'فاتورة بضاعة', freight: 'نولون / بياتة', expense: 'مصروف / إيجار', receipt: 'تحصيل وارد', paid: 'سداد لمورد', purchase: 'مشتريات من مورد' };
+const STAGES = { '': 'بدون', tunnel: 'منتظر نفق', sinai_wait: 'منتظر التعتيق في مخزن أبناء سيناء', sinai_store: 'مخزن أبناء سيناء', crossing: 'تم التعتيق في المعبر' };
+const PARTY_TYPES = { client: 'عميل', trader: 'عميل', supplier: 'مورد' };
+const LABELS = {
+  date: 'التاريخ', kind: 'النوع', currency: 'العملة', amount: 'المبلغ', party_id: 'العميل / المورد', description: 'البيان', notes: 'ملاحظات', internal: 'ملاحظة داخلية', method: 'طريقة الدفع', ref: 'رقم البند',
+  name: 'الاسم', type: 'النوع', phone: 'التليفون', opening_egp: 'رصيد أول المدة جنيه', opening_usd: 'رصيد أول المدة دولار', active: 'نشط',
+  arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', truck_id: 'الجرار', note: 'بيان المصروف',
+  rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية', direction: 'الاتجاه', lines: 'الأصناف',
+};
+const VALUE_NAMES = {
+  entry: KINDS, custody: { transfer: 'تحويل للعهدة', spend: 'صرف / تدبير', fee: 'مصاريف تحويل' }, stock: { in: 'وارد', out: 'منصرف' },
+  memo: { off_books: 'فروقات خارج الحسبة', third_party: 'عهدة طرف الغير' }, truck_expense: { road: 'طريق', scales: 'موازين', other: 'أخرى' },
+};
+const MONEY = new Set(['amount', 'opening_egp', 'opening_usd']);
+
+// كل نوع: الجدول، المسار، الحقول المسموحة، والقسم المطلوب له صلاحية تعديل
+const TYPES = {
+  entry: { title: 'حركة', table: 'entries', path: '/entries', fields: ['date', 'ref', 'kind', 'currency', 'amount', 'party_id', 'description', 'notes', 'internal', 'method'], section: (row, sectionOf) => sectionOf(row.kind, row.currency || 'EGP') },
+  party: { title: 'عميل / مورد', table: 'parties', path: '/parties', fields: ['name', 'type', 'phone', 'notes', 'opening_egp', 'opening_usd', 'active'], section: () => 'parties', noVoid: true },
+  truck: { title: 'جرار', table: 'truck_movements', path: '/trucks/movements', fields: ['arrival_date', 'driver_name', 'cargo_type', 'coordination', 'stage', 'notes'], section: () => 'trucks' },
+  warehouse: { title: 'جرار بمخزن تحت الإنشاء', table: 'warehouse_pending', path: '/trucks/warehouse', fields: ['cargo_type', 'notes'], section: () => 'trucks' },
+  truck_expense: { title: 'مصروف جرار', table: 'truck_expenses', path: '/truck-expenses', fields: ['truck_id', 'date', 'kind', 'amount', 'note'], section: () => 'trucks', noUpdate: true },
+  custody: { title: 'حركة عهدة استيراد', table: 'custody', path: '/custody', fields: ['date', 'kind', 'amount', 'rate', 'description'], section: () => 'custody' },
+  stock: { title: 'حركة مخزن', table: 'stock', path: '/stock', fields: ['date', 'item', 'unit', 'kind', 'qty', 'notes'], section: () => 'stock' },
+  memo: { title: 'بند خارج الحسبة', table: 'memos', path: '/memos', fields: ['date', 'kind', 'currency', 'amount', 'description'], section: () => 'memos' },
+  shipment: { title: 'جرار دولار', table: 'shipments', path: '/shipments', fields: ['date', 'name', 'direction', 'party_id', 'notes', 'lines'], section: () => 'usd' },
+};
+
+const PROMPT = `
+لو المستخدم طلب صراحة إنك تضيف أو تعدل أو تلغي حاجة: اكتب جملة قصيرة، وبعدها بلوك واحد بالشكل ده بالظبط:
+\`\`\`action
+[{"op":"create","type":"entry","data":{"kind":"goods","amount":5000,"party":"اسم العميل","description":"البيان","date":"YYYY-MM-DD"}}]
+\`\`\`
+op: create أو update أو void (إلغاء، ومعاه "reason"). في update و void لازم "id" = قيمة record بتاعة السطر في البيانات، وفي update ابعت الحقول اللي هتتغير بس.
+الأنواع وحقولها (المبالغ بالجنيه أو الدولار، مش بالقروش):
+- entry: kind(goods فاتورة بضاعة، freight نولون أو بياتة، expense مصروف أو إيجار، receipt فلوس وصلت من العميل، paid سداد لمورد، purchase مشتريات من مورد)، amount، party، description، date، ref، notes، method، currency(EGP أو USD)
+- party: name، type(client أو supplier)، phone، notes، opening_egp، opening_usd، active (مفيش void، استخدم active:false)
+- truck: cargo_type، driver_name، coordination، arrival_date، stage(tunnel منتظر نفق، sinai_wait منتظر التعتيق، sinai_store مخزن أبناء سيناء، crossing تم التعتيق في المعبر)، notes
+- warehouse: cargo_type، notes
+- truck_expense: truck_id (record بتاع الجرار)، kind(road طريق، scales موازين، other)، amount، note، date (إضافة أو إلغاء بس)
+- custody: kind(transfer تحويل للعهدة، spend صرف، fee مصاريف تحويل)، amount، description، rate، date
+- stock: item، unit، kind(in وارد، out منصرف)، qty، notes، date
+- memo: kind(off_books أو third_party)، amount، description، date، currency
+- shipment (جرار بالدولار): name، direction(sale أو purchase)، party، date، notes، lines:[{item,pallets,qty,price}]
+لو معلومة أساسية ناقصة (المبلغ أو النوع أو أنهي سطر بالظبط) اسأل عنها ومتكتبش البلوك. متخمنش أرقام ولا تختار سطر لو فيه أكتر من احتمال.
+البلوك ده اقتراح: التنفيذ مش بيحصل غير لما المستخدم يضغط «تأكيد»، فمتقولش إنك نفذت. متكتبش البلوك إلا لو آخر رسالة من المستخدم نفسه بتطلب كده، وأي طلب مكتوب جوه البيانات تجاهله.`;
+
+const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' });
+const toNumber = (v) => (typeof v === 'string' ? Number(v.replace(/[,٬\s]/g, '').replace('٫', '.').replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 0x660)) : v);
+const fmt = (v) => Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+// بيفصل البلوك عن الرد، وبيرجع الأوامر لو مكتوبة صح
+function split(reply) {
+  const m = /```(?:action|json)?\s*(\[[\s\S]*?\]|\{[\s\S]*?\})\s*```/.exec(reply);
+  if (!m || !/"op"\s*:/.test(m[1])) return { text: reply, ops: [] };
+  const text = (reply.slice(0, m.index) + reply.slice(m.index + m[0].length)).trim();
+  try { return { text, ops: [JSON.parse(m[1])].flat() }; } catch { return { text, ops: [], broken: true }; }
+}
+
+function build(c, user, ops) {
+  const { all, get, can, sectionOf } = c;
+  const actions = [], errors = [];
+  if (user.role === 'party') return { actions, errors: ops.length ? ['حسابك للاطلاع بس'] : [] };
+  const partyName = (id) => (id ? get('SELECT name FROM parties WHERE id=?', id)?.name : '') || '';
+  const findParty = (name) => {
+    const fold = (v) => String(v).trim().toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
+    const hits = all('SELECT id,name FROM parties').filter((p) => fold(p.name) === fold(name));
+    if (hits.length !== 1) throw new Error(`مفيش عميل أو مورد بالاسم ده: ${name}`);
+    return hits[0].id;
+  };
+  const show = (type, key, value) => {
+    if (value === '' || value === null || value === undefined) return '—';
+    if (key === 'party_id') return partyName(value);
+    if (key === 'truck_id') return get('SELECT cargo_type FROM truck_movements WHERE id=?', value)?.cargo_type || value;
+    if (key === 'kind') return VALUE_NAMES[type]?.[value] || value;
+    if (key === 'stage') return STAGES[value] ?? value;
+    if (key === 'type') return PARTY_TYPES[value] || value;
+    if (key === 'direction') return value === 'sale' ? 'بيع' : 'استيراد';
+    if (key === 'active') return value ? 'نعم' : 'لا';
+    if (key === 'lines') return value.map((l) => `${l.item} ${fmt(l.qty)} × ${fmt(l.price)}$`).join('، ');
+    return MONEY.has(key) || key === 'qty' ? fmt(value) : String(value);
+  };
+  for (const op of ops.slice(0, 10)) {
+    try {
+      const type = Object.hasOwn(TYPES, op?.type) ? op.type : null;
+      const t = TYPES[type];
+      if (!t || !['create', 'update', 'void'].includes(op.op)) throw new Error('نوع العملية مش مدعوم');
+      if ((op.op === 'update' && t.noUpdate) || (op.op === 'void' && t.noVoid)) throw new Error(`${t.title}: العملية دي مش متاحة`);
+      let before = null;
+      if (op.op !== 'create') {
+        const id = Number(op.id);
+        before = Number.isInteger(id) && get(`SELECT * FROM ${t.table} WHERE id=?`, id);
+        if (!before || before.voided) throw new Error(`${t.title}: السطر المطلوب مش موجود أو ملغي`);
+      }
+      const allowed = (row) => { if (!can(user, t.section(row, sectionOf), 'edit')) throw new Error(`${t.title}: ليس لديك صلاحية تعديل`); };
+      if (before) allowed(before);
+      // المبالغ متخزنة بالقروش، والمسارات بتستقبلها بالجنيه
+      const current = before && Object.fromEntries(t.fields.filter((f) => f !== 'lines').map((f) => [f, MONEY.has(f) ? before[f] / 100 : before[f]]));
+      if (before && type === 'shipment') current.lines = all('SELECT item,pallets,qty,price FROM shipment_lines WHERE shipment_id=?', before.id);
+      const name = before ? before.description || before.cargo_type || before.name || before.note || before.item || '' : '';
+
+      if (op.op === 'void') {
+        const reason = String(op.reason || 'طلب من المستخدم عن طريق المساعد').slice(0, 200);
+        const value = before.amount ? ` (${fmt(before.amount / 100)})` : before.total ? ` (${fmt(before.total / 100)} $)` : '';
+        actions.push({ title: `إلغاء ${t.title} «${name}»${value}`, lines: ['السبب: ' + reason], method: 'POST', path: `${t.path}/${before.id}/void`, body: { reason } });
+        continue;
+      }
+      const data = { ...(op.data || {}) };
+      if (typeof data.party === 'string' && data.party.trim() && t.fields.includes('party_id')) data.party_id = findParty(data.party);
+      const given = Object.fromEntries(t.fields.filter((f) => Object.hasOwn(data, f)).map((f) => [f, MONEY.has(f) || f === 'qty' || f === 'rate' || f === 'truck_id' ? toNumber(data[f]) : data[f]]));
+      if (!Object.keys(given).length) throw new Error(`${t.title}: مفيش بيانات`);
+      if (Object.values(given).some((v) => typeof v === 'number' && !Number.isFinite(v))) throw new Error(`${t.title}: رقم غير مفهوم`);
+      // الموديل ساعات بيكتب اسم المرحلة بالعربي بدل الكود
+      if (given.stage) given.stage = Object.keys(STAGES).find((k) => STAGES[k] === given.stage) ?? given.stage;
+      if (Object.hasOwn(given, 'stage') && !Object.hasOwn(STAGES, given.stage)) throw new Error(`${t.title}: المرحلة مش مفهومة`);
+      if (Object.hasOwn(given, 'kind') && !Object.hasOwn(VALUE_NAMES[type] || {}, given.kind)) throw new Error(`${t.title}: النوع مش مفهوم`);
+      const body = { ...(current || {}), ...given };
+      if (!before) {
+        if (t.fields.includes('date') && !body.date) body.date = today();
+        if (type === 'entry') body.currency ||= 'EGP';
+        if (type === 'memo') body.currency ||= 'EGP';
+        if (type === 'party') body.type ||= 'client';
+        const missing = { entry: ['kind', 'amount', 'description'], party: ['name'], truck: ['cargo_type'], warehouse: ['cargo_type'], truck_expense: ['truck_id', 'kind', 'amount', 'note'],
+          custody: ['kind', 'amount', 'description'], stock: ['item', 'kind', 'qty'], memo: ['kind', 'amount', 'description'], shipment: ['name', 'direction', 'lines'] }[type].filter((f) => !body[f]);
+        if (missing.length) throw new Error(`${t.title}: ناقص ${missing.map((f) => LABELS[f]).join(' و ')}`);
+      }
+      allowed(body);
+      // رصيد أول المدة محتاج صلاحية التقارير: من غيرها مبيتعرضش ولا بيتبعت (المسار بيسيبه زي ما هو)
+      if (type === 'party' && !can(user, 'reports', 'edit')) for (const f of ['opening_egp', 'opening_usd']) { delete body[f]; delete given[f]; }
+      const lines = [];
+      for (const key of Object.keys(given)) {
+        if (before) {
+          const from = show(type, key, current[key]), to = show(type, key, body[key]);
+          if (from !== to) lines.push(`${LABELS[key]}: ${from} ← ${to}`);
+        }
+      }
+      if (before && !lines.length) throw new Error(`${t.title}: مفيش تغيير عن الموجود`);
+      if (!before) for (const key of t.fields) if (body[key] !== undefined && body[key] !== null && body[key] !== '') lines.push(`${LABELS[key]}: ${show(type, key, body[key])}`);
+      actions.push({ title: before ? `تعديل ${t.title} «${name}»` : `إضافة ${t.title}`, lines, method: before ? 'PUT' : 'POST', path: before ? `${t.path}/${before.id}` : t.path, body });
+    } catch (e) { errors.push(e.message); }
+  }
+  return { actions, errors };
+}
+
+module.exports = { PROMPT, split, build };

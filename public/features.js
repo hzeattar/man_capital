@@ -303,8 +303,30 @@ PAGES.splice(PAGES.findIndex((p) => p[0] === 'users'), 0, ['profit', 'حاسبة
 let chatOwner = null;
 let history_ = [];
 const chatLog = h('div', { class: 'chat-log', 'aria-live': 'polite' });
-const chatInput = h('input', { placeholder: 'اسأل عن أي حاجة في حساباتك', maxlength: '2000', 'aria-label': 'سؤالك' });
+const chatInput = h('input', { placeholder: 'اسأل أو اطلب: ضيف، عدّل، الغي...', maxlength: '2000', 'aria-label': 'سؤالك' });
 const bubble = (who, text) => { const b = h('div', { class: 'msg ' + who }, text); chatLog.append(b); chatLog.scrollTop = chatLog.scrollHeight; return b; };
+// المساعد بيقترح بس، والتنفيذ لما المستخدم يضغط تأكيد
+function actionCard(a, owner) {
+  const state = h('div', { class: 'state' });
+  const settle = (text, told) => {
+    buttons.remove();
+    state.textContent = text;
+    if (told && owner === chatOwner) history_ = [...history_, { role: 'user', content: `[${told}: ${a.title}]` }].slice(-8);
+  };
+  const confirm = h('button', { type: 'button', onclick: async () => {
+    if (owner !== chatOwner) return;
+    confirm.disabled = true; state.textContent = '';
+    try {
+      await api(a.path, a.method, a.body);
+      settle('اتنفذ واتسجل في النظام', 'أكدت واتنفذ');
+      render();
+    } catch (e) { confirm.disabled = false; state.textContent = e.message; }
+  } }, 'تأكيد');
+  const buttons = h('div', { class: 'actions' }, confirm, h('button', { type: 'button', class: 'ghost', onclick: () => settle('اتلغى، ومفيش حاجة اتغيرت', 'رفضت') }, 'إلغاء'));
+  chatLog.append(h('div', { class: 'msg bot proposal' + (a.path.endsWith('/void') ? ' danger-card' : '') }, h('b', null, a.title),
+    h('ul', null, a.lines.map((l) => h('li', null, l))), buttons, state));
+  chatLog.scrollTop = chatLog.scrollHeight;
+}
 const chatPanel = h('section', { class: 'chat', hidden: true, 'aria-label': 'المساعد الذكي' },
   h('header', null, h('b', null, 'المساعد الذكي'), h('button', { type: 'button', 'aria-label': 'إغلاق', onclick: () => (chatPanel.hidden = true) }, '×')),
   chatLog, h('form', { onsubmit: async (e) => {
@@ -318,8 +340,13 @@ const chatPanel = h('section', { class: 'chat', hidden: true, 'aria-label': 'ا�
     const owner = chatOwner, messages = [...history_, { role: 'user', content: q }];
     send.disabled = true;
     try {
-      const { reply } = await api('/chat', 'POST', { messages });
-      if (owner === chatOwner) { history_ = [...messages, { role: 'assistant', content: reply }].slice(-8); wait.textContent = reply.replaceAll('**', ''); }
+      const { reply, actions = [] } = await api('/chat', 'POST', { messages });
+      if (owner === chatOwner) {
+        const note = actions.map((a) => `\n[اتعرض على المستخدم للتأكيد: ${a.title}]`).join('');
+        history_ = [...messages, { role: 'assistant', content: reply + note }].slice(-8);
+        wait.textContent = reply.replaceAll('**', '');
+        for (const a of actions) actionCard(a, owner);
+      }
     } catch (x) { wait.textContent = x.message; wait.classList.add('fail'); }
     send.disabled = false;
     chatLog.scrollTop = chatLog.scrollHeight;

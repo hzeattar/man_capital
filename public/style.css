@@ -216,6 +216,12 @@ details.figures th,details.figures td{padding:5px 8px}
 .msg{max-width:88%;padding:7px 12px;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere;background:#fff;border:1px solid var(--rule);align-self:flex-end}
 .msg.user{align-self:flex-start;background:var(--pine);border-color:var(--pine);color:#fff}
 .msg.fail{color:var(--red)}
+.msg.proposal{align-self:stretch;max-width:100%;border:1px solid var(--amber);background:#fff;white-space:normal}
+.msg.proposal.danger-card{border-color:#b3261e}
+.msg.proposal ul{margin:6px 0 10px;padding-inline-start:18px}
+.msg.proposal .actions{display:flex;gap:8px}
+.msg.proposal .state{margin-top:6px;font-weight:600}
+.msg.proposal .state:empty{display:none}
 .chat form{display:flex;gap:8px;padding:10px;border-top:1px solid var(--rule)}
 
 @media(max-width:1100px){

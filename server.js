@@ -623,7 +623,7 @@ function createApp(dbFile) {
   // ---------- الخادم ----------
   const STATIC = {
     '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'],
-    '/features.js': ['features.js', 'text/javascript; charset=utf-8'],
+    '/features.js': ['features.js', 'text/javascript; charset=utf-8'], '/excel.js': ['excel.js', 'text/javascript; charset=utf-8'],
     '/logo.png': ['logo.png', 'image/png'], '/icon.png': ['icon.png', 'image/png'],
     ...Object.fromEntries(['arabic-400', 'arabic-600', 'latin-400', 'latin-600'].map((f) => [`/plex-${f}.woff2`, [`plex-${f}.woff2`, 'font/woff2']])),
   };

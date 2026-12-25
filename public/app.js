@@ -81,81 +81,52 @@ function tabbed(page, tabs) {
   show(activeTabs[page]);
   return h('div', { class: 'tabbed' }, bar, panels);
 }
-// ---------- تصدير ملف إكسيل حقيقي (xlsx) من غير مكتبات ----------
-const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
-const crc32 = (bytes) => { let c = 0xffffffff; for (const b of bytes) c = CRC[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
-// ملف zip من غير ضغط
-function zip(files) {
-  const enc = new TextEncoder(), parts = [], dir = [];
-  const le = (size, ...fields) => { const v = new DataView(new ArrayBuffer(size)); for (const [at, n, bytes] of fields) v[bytes === 2 ? 'setUint16' : 'setUint32'](at, n, true); return new Uint8Array(v.buffer); };
-  let offset = 0;
-  for (const [name, text] of files) {
-    const n = enc.encode(name), data = enc.encode(text), crc = crc32(data);
-    const meta = (at) => [[at, 20, 2], [at + 2, 0x800, 2], [at + 10, crc, 4], [at + 14, data.length, 4], [at + 18, data.length, 4], [at + 22, n.length, 2]];
-    parts.push(le(30, [0, 0x04034b50, 4], ...meta(4)), n, data);
-    dir.push(le(46, [0, 0x02014b50, 4], [4, 20, 2], ...meta(6), [42, offset, 4]), n);
-    offset += 30 + n.length + data.length;
-  }
-  const size = dir.reduce((a, b) => a + b.length, 0);
-  return new Blob([...parts, ...dir, le(22, [0, 0x06054b50, 4], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, offset, 4])],
-    { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
-}
-const xml = (v) => String(v ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-// النصوص بتتكتب inlineStr فمستحيل تتنفذ كمعادلات
-function worksheet(rows) {
-  const widths = [];
-  const body = rows.map((row, r) => '<row>' + row.map((v, c) => {
-    widths[c] = Math.min(60, Math.max(widths[c] || 10, String(v ?? '').length + 3));
-    const style = r ? 0 : 1;
-    return typeof v === 'number' && Number.isFinite(v) ? `<c s="${r ? 2 : 1}"><v>${v}</v></c>` : `<c s="${style}" t="inlineStr"><is><t xml:space="preserve">${xml(v)}</t></is></c>`;
-  }).join('') + '</row>').join('');
-  return '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    + '<sheetViews><sheetView workbookViewId="0" rightToLeft="1"><pane ySplit="1" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>'
-    + (widths.length ? '<cols>' + Array.from(widths, (w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w || 10}" customWidth="1"/>`).join('') + '</cols>' : '')
-    + `<sheetData>${body}</sheetData></worksheet>`;
-}
-function workbook(sheets) {
-  const used = new Set();
-  const names = sheets.map(([name]) => { let n = name.replace(/[\[\]:*?/\\]/g, ' ').slice(0, 31); while (used.has(n)) n = n.slice(0, 28) + ' ' + used.size; used.add(n); return n; });
-  const head = '<?xml version="1.0" encoding="UTF-8"?>';
-  const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
-  const type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.';
-  return zip([
-    ['[Content_Types].xml', `${head}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${type}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${type}styles+xml"/>${names.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="${type}worksheet+xml"/>`).join('')}</Types>`],
-    ['_rels/.rels', `${head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
-    ['xl/workbook.xml', `${head}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${rel}"><sheets>${names.map((n, i) => `<sheet name="${xml(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`],
-    ['xl/_rels/workbook.xml.rels', `${head}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${names.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${rel}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}<Relationship Id="rId${names.length + 1}" Type="${rel}/styles" Target="styles.xml"/></Relationships>`],
-    ['xl/styles.xml', `${head}<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="3"><xf/><xf fontId="1" applyFont="1"/><xf numFmtId="4" applyNumberFormat="1"/></cellXfs></styleSheet>`],
-    ...sheets.map(([, rows], i) => [`xl/worksheets/sheet${i + 1}.xml`, worksheet(rows)]),
-  ]);
-}
-function saveWorkbook(name, sheets) {
-  const a = h('a', { href: URL.createObjectURL(workbook(sheets)), download: name + '.xlsx' });
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60_000); // الموبايل بيتأخر في التحميل
-}
+// ---------- التصدير (بناء الملف في excel.js) ----------
 let collecting = null; // وقت تصدير السجل الكامل بنجمع الأقسام بدل ما ننزل كل واحد لوحده
-function downloadCsv(name, header, rows) {
-  if (collecting) collecting.push([name, [header, ...rows]]);
-  else saveWorkbook(name, [[name, [header, ...rows]]]);
+function downloadCsv(name, header, rows, sums) {
+  const sheet = plainSheet(name, header, rows, sums);
+  if (collecting) collecting.push(sheet);
+  else saveWorkbook(name, [sheet]);
 }
-// كل الأقسام المسموحة للحساب في ملف واحد، كل قسم في ورقة
-async function exportAll(summarySheet) {
-  toast('بنجهز الملف...');
-  collecting = [summarySheet];
+// بيانات ملف الحساب: كل قسم المستخدم ممنوع منه مبيتطلبش أصلاً
+async function accountData() {
+  const sections = { freight: 'freight', goods: 'goods', expense: 'expenses', receipt: 'money' };
+  const data = { allowed: (key) => can(sections[key]), entries: await api('/entries') };
+  if (can('usd')) data.shipments = await api('/shipments');
+  for (const key of ['custody', 'memos', 'stock']) if (can(key)) data[key] = await api('/' + key);
+  const names = new Set(data.entries.filter((e) => e.currency !== 'USD' && !e.voided && e.party && !['paid', 'purchase'].includes(e.kind)).map((e) => e.party));
+  if (names.size === 1) data.party = [...names][0];
+  return data;
+}
+const truckData = async () => truckSheets(await api('/trucks'), await api('/truck-expenses'));
+async function exporting(fn) {
+  try { toast('بنجهز الملف...'); await fn(); } catch (e) { toast(e.message); }
+}
+const exportAccounts = () => exporting(async () => {
+  const data = await accountData();
+  saveWorkbook(`${data.party ? 'حساب ' + data.party : 'الحسابات'} ${today()}`, accountSheets(data));
+});
+const exportTrucks = () => exporting(async () => saveWorkbook('حركة جرارات التصدير ' + today(), await truckData()));
+// شيت قسم واحد بنفس شكله في ملف الحساب وبإجماليه
+const exportSection = (name) => exporting(async () => {
+  const sheet = accountSheets(await accountData()).find((s) => s.name === name);
+  if (!sheet) return toast('مفيش بيانات للتصدير');
+  saveWorkbook(`${name} ${today()}`, [sheet]);
+});
+// كل المسموح للحساب في ملف واحد: شيتات الحساب، وبعدها الجرارات، وبعدها أرصدة العملاء وسجل العمليات
+const exportAll = () => exporting(async () => {
+  const sheets = accountSheets(await accountData());
+  if (can('trucks')) sheets.push(...await truckData());
+  collecting = sheets;
   try {
     for (const [key, , allowed, render] of PAGES) {
-      if (key === 'summary' || !allowed()) continue;
+      if (!['parties', 'audit'].includes(key) || !allowed()) continue;
       const nodes = [await render()].flat(Infinity);
-      const button = nodes.flatMap((n) => (n?.querySelectorAll ? [...n.querySelectorAll('button')] : [])).find((b) => b.textContent === 'تصدير إكسيل');
-      button?.click();
+      nodes.flatMap((n) => (n?.querySelectorAll ? [...n.querySelectorAll('button')] : [])).find((b) => b.textContent === 'تصدير إكسيل')?.click();
     }
-    saveWorkbook('السجل الكامل ' + today(), collecting);
-  } catch (e) { toast(e.message); }
-  collecting = null;
-}
+    saveWorkbook('السجل الكامل ' + today(), sheets);
+  } finally { collecting = null; }
+});
 
 function field(f, value) {
   let input;
@@ -238,21 +209,13 @@ async function entriesPage(key) {
       { t: 'نوع الوارد / الدفعة', v: (e) => [KINDS[e.kind], e.method && h('div', { class: 'sub' }, e.method)] },
       { t: 'البيان والتفاصيل الموثقة', v: body }, amountCol(page.cur === 'USD' ? 'المبلغ ($)' : 'المبلغ (جنيه)'), party, ...(edit ? [actionCol] : [])];
   };
+  // الأقسام بالجنيه بتتصدر بنفس شيت الإكسيل (بالبحث والفترة المختارين) وبإجماليها
   const exportCsv = () => {
-    const rows = shownSorted.map((e, i) => {
-      if (key === 'goods') return [i + 1, e.date, e.description, e.amount / 100, e.notes, KINDS[e.kind], e.party || '', e.voided || ''];
-      if (key === 'freight') return [i + 1, e.date, e.description, e.amount / 100, (runningMap.get(e.id) || 0) / 100, e.party || '', e.voided || ''];
-      if (key === 'expenses') return [i + 1, e.date, e.description, e.amount / 100, e.party || '', e.voided || ''];
-      return [i + 1, e.date, KINDS[e.kind], e.description, e.amount / 100, e.party || '', e.notes, e.voided || ''];
-    });
-    const headers = {
-      goods: ['م', 'التاريخ', 'نوع البضاعة والتفاصيل', 'المجموع', 'ملاحظات', 'النوع', 'الطرف', 'ملغاة'],
-      freight: ['م', 'التاريخ', 'البيان', 'المبلغ', 'الإجمالي التراكمي', 'الطرف', 'ملغاة'],
-      expenses: ['م', 'التاريخ', 'البيان', 'المبلغ', 'الطرف', 'ملغاة'],
-      money: ['م', 'التاريخ', 'نوع الوارد / الدفعة', 'البيان', 'المبلغ', 'الطرف', 'ملاحظات', 'ملغاة'],
-      usdpay: ['م', 'التاريخ', 'نوع الحركة', 'البيان', 'المبلغ $', 'الطرف', 'ملاحظات', 'ملغاة'],
-    };
-    downloadCsv(page.title, headers[key], rows);
+    if (key === 'usdpay') return exportSection('الدولار والاستيراد');
+    const own = { goods: 'goods', freight: 'freight', expenses: 'expense', money: 'receipt' }[key];
+    const names = new Set(shown.map((e) => e.party).filter(Boolean));
+    const sheets = accountSheets({ entries: shown, allowed: (k) => k === own, party: names.size === 1 ? [...names][0] : '' }).filter((x) => x.name !== 'الملخص العام');
+    saveWorkbook(`${page.title} ${today()}`, sheets);
   };
   const draw = () => {
     const s = search.value.trim();
@@ -329,14 +292,14 @@ async function summaryPage() {
   // كل قسم (أولاً، ثانياً...) في تاب لوحده
   const starts = rows.flatMap((r, i) => (r.section ? [i] : []));
   const part = (n) => rows.slice(starts[n], starts[n + 1]);
-  const exportFull = () => exportAll(['الملخص العام', [['البند / البيان', 'القيمة', 'ملاحظات وتفاصيل'],
-    ...rows.map((r) => (r.section ? [r.section, '', ''] : [r.label, r.value, r.note || '']))]]);
   return [
     letterhead(),
     head('الملخص العام',
       can('trucks') && h('button', { class: 'ghost', onclick: () => (location.hash = 'trucks') }, 'متابعة حركة الجرارات'),
       h('button', { class: 'ghost', onclick: () => print() }, 'طباعة / PDF'),
-      h('button', { class: 'ghost', onclick: exportFull }, 'تصدير السجل كامل')),
+      h('button', { class: 'ghost', onclick: exportAccounts }, 'إكسيل الحسابات'),
+      can('trucks') && h('button', { class: 'ghost', onclick: exportTrucks }, 'إكسيل الجرارات'),
+      h('button', { class: 'ghost', onclick: exportAll }, 'تصدير السجل كامل')),
     tabbed('summary', [
       ['overview', 'نظرة عامة', sheetSummary(rows.filter((r) => r.key)), 'no-print'],
       ['egp', 'الجنيه', sheetSummary(part(0))],
@@ -365,7 +328,7 @@ async function partiesPage() {
   return [
     head('حسابات العملاء والموردين', edit && h('button', { onclick: () => partyForm() }, '+ إضافة'),
       rep && h('button', { class: 'ghost', onclick: () => downloadCsv('أرصدة العملاء والموردين', ['الاسم', 'النوع', 'التليفون', 'رصيد جنيه (موجب = عليه)', 'رصيد دولار'],
-        rows.map((p) => [p.name, TYPES[p.type], p.phone, p.balance_egp / 100, p.balance_usd / 100])) }, 'تصدير إكسيل')),
+        rows.map((p) => [p.name, TYPES[p.type], p.phone, p.balance_egp / 100, p.balance_usd / 100]), rep ? [3, 4] : []) }, 'تصدير إكسيل')),
     table([
       { t: 'الاسم', v: (p) => [rep ? h('a', { href: '#statement/' + p.id }, p.name) : p.name, p.active ? null : h('span', { class: 'sub' }, ' (موقوف)')] },
       { t: 'النوع', v: (p) => TYPES[p.type] }, { t: 'التليفون', num: true, v: (p) => p.phone },
@@ -386,13 +349,14 @@ async function statementPage(id) {
   const sum = (rows) => rows.reduce((t, r) => t + r.amount, 0);
   const lineText = (l) => `${l.item}${l.pallets ? ' (' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}$`;
   const text = (r) => [r.description, r.notes && h('div', { class: 'sub' }, r.notes)];
+  // كشف العميل بنفس تقسيمة ملف الحساب (للفترة المختارة)
   const download = () => {
-    const out = [];
-    for (const c of ['EGP', 'USD']) {
-      if (data[c].opening) out.push([c, '', '', 'رصيد أول المدة', '', '', data[c].opening / 100]);
-      for (const r of data[c].rows) out.push([c, r.ref || '', r.date, r.description, r.signed > 0 ? r.signed / 100 : '', r.signed < 0 ? -r.signed / 100 : '', r.balance / 100]);
-    }
-    downloadCsv('كشف حساب ' + data.party.name, ['العملة', 'م', 'التاريخ', 'البيان', mine ? 'عليك' : 'عليه', mine ? 'لك' : 'له', 'الرصيد'], out);
+    const rows = [...data.EGP.rows, ...data.USD.rows.map((r) => ({ ...r, currency: 'USD' }))];
+    const ships = data.USD.rows.filter((r) => r.kind.startsWith('shipment_')).map((r) => ({ id: r.id, date: r.date, name: r.description, direction: r.kind.slice(9), lines: r.lines }));
+    saveWorkbook(`حساب ${data.party.name} ${today()}`, accountSheets({
+      party: data.party.name, entries: rows.filter((r) => !r.kind.startsWith('shipment_')),
+      shipments: data.USD.rows.length ? ships : undefined, openingEgp: data.EGP.opening, openingUsd: data.USD.opening,
+    }));
   };
   const draw = async () => {
     data = await api(`${base}?from=${from.value}&to=${to.value}`);
@@ -526,13 +490,7 @@ async function shipmentsPage() {
   const usdEntries = entries.filter((e) => e.currency === 'USD' && !e.voided);
   const received = usdEntries.filter((e) => e.kind === 'receipt').reduce((t, e) => t + e.amount, 0);
   const paid = usdEntries.filter((e) => e.kind === 'paid').reduce((t, e) => t + e.amount, 0);
-  const exportCsv = () => {
-    const out = [];
-    for (const s of rows) {
-      for (const l of s.lines) out.push([s.date, s.name, KINDS['shipment_' + s.direction], s.party || '', l.item, l.pallets, l.qty, l.price, l.total / 100, s.voided || '']);
-    }
-    downloadCsv('جرارات الدولار', ['التاريخ', 'اسم الجرار', 'النوع', 'الطرف', 'الصنف', 'البالتات × الشرنك', 'إجمالي الشرنك', 'سعر الشرنك $', 'الإجمالي $', 'ملغاة'], out);
-  };
+  const exportCsv = () => exportSection('الدولار والاستيراد');
   return [
     head('الدولار والاستيراد', edit && h('button', { onclick: () => shipmentForm() }, '+ جرار جديد'),
       h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
@@ -581,9 +539,10 @@ async function simplePage(key) {
       card('إجمالي ما تم تدبيره وصرفه فعلياً', money(spend + fee, 'EGP')),
       card('الرصيد المتبقي من عهدة الاستيراد', money(transfer - spend - fee, 'EGP'), true));
   }
-  const csvHeaders = ['م', ...fields.map((f) => f.t.replace(/ \(.*\)/, '')), 'ملغاة'];
-  const exportCsv = () => downloadCsv(title, csvHeaders, rows.map((r, i) => [i + 1,
-    ...fields.map((f) => f.money ? r[f.n] / 100 : f.options ? (f.options.find(([v]) => v === r[f.n])?.[1] || r[f.n]) : r[f.n]), r.voided || '']));
+  const csvHeaders = ['م', ...fields.map((f) => f.t.replace(/ \(.*\)/, ''))];
+  const exportCsv = () => (key === 'custody' ? exportSection('الدولار والاستيراد') : downloadCsv(title, csvHeaders, rows.filter((r) => !r.voided).map((r, i) => [i + 1,
+    ...fields.map((f) => f.money ? r[f.n] / 100 : f.options ? (f.options.find(([v]) => v === r[f.n])?.[1] || r[f.n]) : r[f.n] ?? '')]),
+  fields.flatMap((f, i) => (f.money ? [i + 1] : []))));
   const list = table([{ t: 'م', num: true, v: (r, i) => i + 1 }, ...fields.map((f) => ({ t: f.t.replace(/ \(.*\)/, ''), num: f.type === 'number' || f.type === 'date', v: (r) => show(f, r) })),
       ...(edit ? [{ t: '', act: true, v: (r) => r.voided ? h('span', { class: 'sub' }, 'ملغى: ' + r.voided) : h('div', { class: 'actions' },
         h('button', { class: 'small ghost', onclick: () => open(r) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal(`/${key}/${r.id}`) }, 'إلغاء')) }] : [])],
@@ -630,17 +589,9 @@ async function trucksPage() {
     { label: 'تنسيق غير محدد (يُحدد لاحقاً)', value: (T.coordination.unknown || 0) + (T.coordination.other || 0), note: 'جرارات في انتظار تحديد المنسق' },
     { label: 'رصيد جرارات مخزن تحت الإنشاء', value: T.warehouse_pending || 0, note: 'جرارات رصيد مخزن تحت الإنشاء', key: true },
   ];
-  const exportCsv = () => {
-    const out = data.movements.map((m, i) => [i + 1, m.arrival_date, m.driver_name, m.cargo_type, m.coordination,
-      m.tunnel_wait, m.sinai_wait, m.sinai_cleared, m.crossing_cleared, m.current, m.voided || '']);
-    out.push([]); out.push(['رصيد جرارات مخزن تحت الإنشاء']);
-    for (const [i, w] of data.warehouse.entries()) out.push([i + 1, w.cargo_type, w.notes || '', w.voided || '']);
-    downloadCsv('حركة جرارات التصدير',
-      ['م', 'تاريخ وصول السيارة للتحميل', 'اسم السائق', 'نوع الحمولة', 'التنسيق', 'انتظار نفق', 'انتظار مخازن أبناء سيناء', 'تعتيق مخزن أبناء سيناء', 'تم التعتيق في المعبر', 'الموقف الحالي للسيارة', 'ملغاة'], out);
-  };
   return [
     head('متابعة حركة جرارات التصدير', edit && h('button', { onclick: () => truckMovementForm() }, '+ إضافة جرار'),
-      h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
+      h('button', { class: 'ghost', onclick: exportTrucks }, 'تصدير إكسيل')),
     tabbed('trucks', [
     ['summary', 'الملخص', sheetSummary(summaryRows, null, 'العدد', 'ملاحظات')],
     ['moves', `حركة الجرارات (${data.movements.filter((m) => !m.voided).length})`, table([
