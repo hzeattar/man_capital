@@ -92,7 +92,8 @@ function build(c, user, ops) {
       if ((op.op === 'update' && t.noUpdate) || (op.op === 'void' && t.noVoid)) throw new Error(`${t.title}: العملية دي مش متاحة`);
       let before = null;
       if (op.op !== 'create') {
-        const id = Number(op.id);
+        // الموديلات المجانية ساعات بتحط رقم السطر جوه data أو باسم record
+        const id = Number(op.id ?? op.record ?? op.data?.id ?? op.data?.record);
         before = Number.isInteger(id) && get(`SELECT * FROM ${t.table} WHERE id=?`, id);
         if (!before || before.voided) throw new Error(`${t.title}: السطر المطلوب مش موجود أو ملغي`);
       }

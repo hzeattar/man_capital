@@ -51,7 +51,7 @@ test('المساعد بيقترح العمليات بالصلاحيات، ومب
   assert.deepEqual([e.amount, e.party_id, e.description], [500000, party, 'سكر']);
 
   // تعديل حقل واحد بيسيب الباقي زي ما هو
-  r = await ask(admin, [{ op: 'update', type: 'entry', id: e.id, data: { amount: 6000 } }]);
+  r = await ask(admin, [{ op: 'update', type: 'entry', data: { id: e.id, amount: 6000 } }]);
   assert.match(r.actions[0].lines.join(), /5,000 ← 6,000/);
   await run(admin, r.actions[0]);
   [e] = await admin('GET', '/entries');
