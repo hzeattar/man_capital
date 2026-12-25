@@ -32,6 +32,7 @@ function expensesModal(truck) {
   const load = async () => {
     const rows = (await api('/truck-expenses')).filter((x) => x.truck_id === truck.id);
     const live = rows.filter((x) => !x.voided);
+    rows.splice(0, rows.length, ...live);
     const byKind = Object.entries(EXPENSE_LABEL).map(([k, t]) => [t, live.filter((x) => x.kind === k).reduce((a, x) => a + x.amount, 0)]);
     list.replaceChildren(
       h('div', { class: 'cards' }, byKind.map(([t, v]) => card(t, egp(v))), card('إجمالي مصروفات الجرار', egp(live.reduce((a, x) => a + x.amount, 0)), true)),
@@ -41,10 +42,10 @@ function expensesModal(truck) {
         { t: 'البيان / ملاحظات', v: (x) => [x.note, x.voided && h('div', { class: 'sub' }, 'ملغى: ' + x.voided)] },
         { t: 'المبلغ', num: true, v: (x) => egp(x.amount) },
         ...(edit ? [{ t: '', act: true, v: (x) => !x.voided && h('button', { type: 'button', class: 'small danger', onclick: async () => {
-          const reason = prompt('سبب إلغاء المصروف؟');
+          const reason = prompt('تحذف المصروف ده؟ اكتب السبب أو سيبها زي ما هي', 'بدون سبب');
           if (!reason) return;
           try { await api(`/truck-expenses/${x.id}/void`, 'POST', { reason }); changed = true; await load(); } catch (e) { err.textContent = e.message; }
-        } }, 'إلغاء') }] : []),
+        } }, 'حذف') }] : []),
       ], rows, { rowClass: (x) => (x.voided ? 'void' : null), emptyText: 'لا توجد مصروفات مسجلة على الجرار ده' }));
   };
   const add = edit && h('form', { class: 'expense-add', onsubmit: async (ev) => {
@@ -92,15 +93,24 @@ setPage('trucks', (original) => async () => {
 
 // ---------- سجل العمليات بلغة مفهومة ----------
 const TARGETS = { entries: 'حركة حساب', parties: 'طرف', users: 'حساب مستخدم', shipments: 'جرار دولار', truck_movements: 'حركة جرار', truck_expenses: 'مصروف جرار',
-  warehouse_pending: 'رصيد مخزن تحت الإنشاء', custody: 'بند عهدة استيراد', stock: 'حركة مخزن', memos: 'بند خارج الحسبة' };
+  warehouse_pending: 'رصيد مخزن تحت الإنشاء', custody: 'بند عهدة استيراد', stock: 'حركة مخزن', memos: 'بند خارج الحسبة', workers: 'عامل', attendance: 'حضور عامل', worker_payments: 'قبض / سلفة عامل' };
 const FIELDS = { date: 'التاريخ', ref: 'رقم البند', kind: 'النوع', currency: 'العملة', amount: 'المبلغ', party_id: 'الطرف', description: 'البيان', notes: 'الملاحظات',
   internal: 'الملاحظة الداخلية', method: 'طريقة الدفع', name: 'الاسم', type: 'النوع', phone: 'التليفون', opening_egp: 'رصيد أول المدة (جنيه)', opening_usd: 'رصيد أول المدة (دولار)',
   active: 'الحالة', username: 'اسم المستخدم', role: 'نوع الحساب', perms: 'الصلاحيات', password_reset: 'إعادة تعيين كلمة السر', direction: 'اتجاه الجرار', total: 'الإجمالي', lines: 'الأصناف',
   arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية',
-  note: 'بيان المصروف', truck: 'الجرار', reason: 'سبب الإلغاء' };
+  note: 'بيان المصروف', truck: 'الجرار', reason: 'سبب الحذف',
+  job: 'الوظيفة', category: 'نوع العمالة', pay: 'طريقة الحساب', work_days: 'أيام العمل', overtime_rate: 'أجر الساعة الإضافية', start_date: 'تاريخ البداية',
+  worker: 'العامل', worker_id: 'رقم العامل', status: 'الحالة', check_in: 'الحضور', check_out: 'الانصراف', overtime: 'ساعات إضافية', trips: 'الطلعات', voided: 'سبب الحذف' };
 const CUSTOM_KIND = { transfer: 'تحويل للعهدة', spend: 'تدبير وصرف', fee: 'مصاريف تحويل', in: 'وارد', out: 'منصرف', off_books: 'خارج الحسبة', third_party: 'عهدة طرف الغير', ...EXPENSE_LABEL };
 function auditValue(key, v, row, table) {
   if (v === null || v === undefined || v === '') return 'فاضي';
+  if (key === 'category') return W_CATEGORY[v] || v;
+  if (key === 'status') return W_STATUS[v] || v;
+  if (key === 'pay' && W_PAY[v]) return W_PAY[v];
+  if (key === 'kind' && table === 'worker_payments') return W_KIND[v] || v;
+  if (table === 'workers' && key === 'rate') return money(v, 'EGP');
+  if (table === 'attendance' && key === 'rate') return money(v, 'EGP');
+  if (key === 'overtime_rate') return money(v, 'EGP');
   if (['amount', 'total', 'opening_egp', 'opening_usd'].includes(key)) {
     const usd = key === 'opening_usd' || row.currency === 'USD' || table === 'shipments';
     return money(v, usd ? 'USD' : 'EGP');
@@ -132,7 +142,9 @@ function explain(a) {
   if (a.action === 'restore') return ['استرجع نسخة احتياطية (البيانات كلها اتبدلت بيها)'];
   if (table.startsWith('import')) return [table === 'import_trucks' ? 'استورد حركة الجرارات من ملف الإكسيل' : 'استورد الحسابات من ملف الإكسيل'];
   if (a.action === 'password') return ['غيّر كلمة السر بتاعته'];
-  if (a.action === 'void') return [`ألغى ${what} رقم ${id}`, ...lines(d, Object.keys(d))];
+  if (a.action === 'void') return [`حذف ${what} رقم ${id}`, ...lines(d, Object.keys(d))];
+  if (a.action === 'untrash') return [`رجّع ${what} رقم ${id} من سلة المحذوفات`, ...lines(d, Object.keys(d))];
+  if (a.action === 'delete') return [`حذف ${what} رقم ${id} نهائياً`, ...lines(d, Object.keys(d))];
   if (a.action === 'create') return [`أضاف ${what} جديد`, ...lines(d, Object.keys(d))];
   if (!d.before) return [`عدّل ${what} رقم ${id}`, ...lines(d, Object.keys(d))];
   const same = (k) => JSON.stringify(d.before[k] ?? '') === JSON.stringify(d.after[k] ?? '');
@@ -240,7 +252,7 @@ setPage('summary', (original) => async () => {
 const PROFIT_LINES = [
   ['goods', 'فواتير البضائع', 'in'], ['freight', 'النولون والبياتات', 'in'], ['usd_sales', 'مبيعات الجرارات', 'in', 'USD'],
   ['purchase', 'مشتريات من الموردين', 'out'], ['usd_imports', 'جرارات الاستيراد', 'out', 'USD'], ['expense', 'المصروفات النثرية والإيجارات', 'out'],
-  ['truck_expenses', 'مصروفات الجرارات (طريق وموازين)', 'out'], ['transfer_fees', 'مصاريف تحويل العملة', 'out'],
+  ['truck_expenses', 'مصروفات الجرارات (طريق وموازين)', 'out'], ['wages', 'أجور العمال', 'out'], ['transfer_fees', 'مصاريف تحويل العملة', 'out'],
 ];
 async function profitPage() {
   const from = h('input', { type: 'date' }), to = h('input', { type: 'date' });

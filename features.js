@@ -85,6 +85,7 @@ function register(c) {
       usd_sales: ship('sale'), usd_imports: ship('purchase'),
       transfer_fees: sum("SELECT SUM(amount) t FROM custody WHERE kind=? AND voided IS NULL AND date BETWEEN ? AND ?", 'fee'),
       truck_expenses: sum('SELECT SUM(amount) t FROM truck_expenses WHERE voided IS NULL AND date BETWEEN ? AND ?'),
+      wages: c.staff.cost(from, to),
     };
   });
 
@@ -135,6 +136,13 @@ function register(c) {
           expenses: mine.map((x) => ({ record: x.id, date: x.date, kind: x.kind, amount: money(x.amount), note: x.note })), expenses_total: money(mine.reduce((a, x) => a + x.amount, 0)) };
       });
       data.warehouse_pending = all('SELECT id record,cargo_type,notes FROM warehouse_pending WHERE voided IS NULL');
+    }
+    if (can(user, 'workers')) {
+      const totalsOf = (t) => Object.fromEntries(Object.entries(t).map(([k, v]) => [k, ['days', 'absent', 'overtime', 'trips'].includes(k) ? v : money(v)]));
+      data.workers = c.staff.list('', '9999-99-99').map((w) => ({ record: w.id, name: w.name, job: w.job, category: w.category, pay: w.pay, rate: money(w.rate), overtime_rate: money(w.overtime_rate), active: !!w.active, account: totalsOf(w.total) }));
+      data.attendance = numbered(all('SELECT a.id, a.date, a.status, a.check_in, a.check_out, a.overtime, a.trips, w.name worker FROM attendance a JOIN workers w ON w.id=a.worker_id WHERE a.voided IS NULL ORDER BY a.date DESC, a.id DESC LIMIT 300'));
+      data.worker_payments = all('SELECT p.id record, p.date, p.kind, p.amount, p.notes, w.name worker FROM worker_payments p JOIN workers w ON w.id=p.worker_id WHERE p.voided IS NULL ORDER BY p.date DESC, p.id DESC')
+        .map((p) => ({ ...p, amount: money(p.amount) }));
     }
     for (const table of ['custody', 'stock', 'memos']) if (can(user, table)) data[table] = readable(numbered(all(`SELECT * FROM ${table} WHERE voided IS NULL ORDER BY date DESC, id DESC`)));
     if (user.role === 'admin') data.users = all('SELECT name,username,role,active FROM users');

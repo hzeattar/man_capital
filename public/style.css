@@ -272,6 +272,15 @@ details.figures th,details.figures td{padding:5px 8px}
   .profit-line input[type=number]{width:112px}
   .sheet-summary th:nth-child(3),.sheet-summary td.note{display:none}
 }
+/* كشف الحضور اليومي */
+.attendance{display:grid;gap:8px}
+.att-row{display:grid;grid-template-columns:minmax(140px,1.4fr) repeat(5,minmax(96px,1fr)) auto;gap:8px;align-items:end;background:#fff;border:1px solid #dfe6e2;border-radius:10px;padding:10px 12px}
+.att-row.saved{border-inline-start:4px solid #0e7a55}
+.att-row b .sub{display:block;font-weight:400}
+.att-row label{font-size:12px;color:var(--mute)}
+.att-row input,.att-row select{width:100%}
+@media screen and (max-width:1100px){.att-row{grid-template-columns:repeat(3,1fr)}.att-row b,.att-row .actions{grid-column:1/-1}}
+@media screen and (max-width:640px){.att-row{grid-template-columns:1fr 1fr}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 @media print{
   @page{margin:12mm}

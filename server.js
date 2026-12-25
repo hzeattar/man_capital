@@ -7,8 +7,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { open, hashPassword, checkPassword } = require('./db');
 const features = require('./features');
+const workers = require('./workers');
 
-const SECTIONS = ['parties', 'goods', 'freight', 'expenses', 'money', 'usd', 'trucks', 'custody', 'stock', 'memos', 'reports'];
+const SECTIONS = ['parties', 'goods', 'freight', 'expenses', 'money', 'usd', 'trucks', 'custody', 'stock', 'memos', 'workers', 'reports'];
 const SESSION_MS = 12 * 3600 * 1000;
 
 class HttpError extends Error {
@@ -263,6 +264,9 @@ function createApp(dbFile) {
       (s) => ({ id: s.id, page: 'shipments', title: s.name, sub: s.lines.map((l) => l.item).join('، '), date: s.date, amount: s.total, currency: 'USD' }));
     }
 
+    if (can(user, 'workers')) add('workers', 'العمال', all('SELECT * FROM workers ORDER BY name'), (w) => [w.name, w.phone, w.job, w.notes],
+      (w) => ({ id: w.id, page: 'workers/' + w.id, title: w.name, sub: [w.job, w.phone].filter(Boolean).join('، ') }));
+
     if (can(user, 'trucks')) {
       add('trucks', 'حركة الجرارات', all('SELECT * FROM truck_movements WHERE voided IS NULL ORDER BY id').map(decorateTruck),
         (t) => [t.cargo_type, t.driver_name, t.coordination, t.current, t.notes, t.arrival_date],
@@ -298,12 +302,29 @@ function createApp(dbFile) {
   };
   const unique = (fn) => { try { return fn(); } catch (e) { if (/UNIQUE/.test(e.message)) fail(409, 'الاسم مستخدم من قبل'); throw e; } };
 
+  // ---------- نسخة احتياطية تلقائية: مرة في اليوم جنب القاعدة، وبنحتفظ بآخر 14 ----------
+  let backedUp = '';
+  function autoBackup() {
+    const day = new Date().toISOString().slice(0, 10);
+    if (backedUp === day) return;
+    backedUp = day;
+    try {
+      const dir = path.join(path.dirname(dbFile), 'backups');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `auto-${day}.db`);
+      if (!fs.existsSync(file)) db.exec(`VACUUM INTO '${file.replaceAll("'", "''")}'`);
+      for (const old of fs.readdirSync(dir).filter((f) => /^auto-.*\.db$/.test(f)).sort().slice(0, -14)) fs.rmSync(path.join(dir, old));
+    } catch (e) { console.error('auto backup failed:', e.message); }
+  }
+  autoBackup();
+
   // ---------- المسارات ----------
   const routes = [];
   const route = (method, pattern, handler, rawLimit) => routes.push({ method, re: new RegExp('^/api' + pattern + '$'), handler, rawLimit });
 
   const attempts = new Map(); // حماية من تخمين كلمة السر
   route('POST', '/login', ({ body, res, req }) => {
+    autoBackup();
     const username = str(body.username, 'اسم المستخدم', { required: true, max: 50 });
     // ورا بروكسي الاستضافة كل الزوار ليهم نفس العنوان، فبناخد العنوان الحقيقي من الهيدر
     // cf-connecting-ip بنصدقه بس لو الاستضافة ورا Cloudflare، غير كده أي حد يقدر يزوره
@@ -618,12 +639,46 @@ function createApp(dbFile) {
     }
   }, 20_000_000);
 
-  features.register({ route, all, get, insert, update, need, adminOnly, can, fail, str, date, positiveCents, log, statement, summary, partyBalances, truckSummary, sectionOf });
+  const staff = workers.register({ route, all, get, run, insert, update, need, fail, str, num, date, cents, positiveCents, log, tx });
+  features.register({ route, all, get, insert, update, need, adminOnly, can, fail, str, date, positiveCents, log, statement, summary, partyBalances, truckSummary, sectionOf, staff });
+
+  // ---------- سلة المحذوفات (للمدير): استرجاع أو حذف نهائي ----------
+  const TRASH = ['entries', 'shipments', 'truck_movements', 'warehouse_pending', 'truck_expenses', 'custody', 'stock', 'memos', 'attendance', 'worker_payments'];
+  const trashed = (table, id) => {
+    if (!TRASH.includes(table)) fail(404, 'غير موجود');
+    const row = existing(table, id);
+    return row.voided ? row : fail(409, 'السطر ده مش محذوف');
+  };
+  route('GET', '/trash', ({ user }) => {
+    adminOnly(user);
+    return TRASH.flatMap((table) => all(`SELECT * FROM ${table} WHERE voided IS NOT NULL ORDER BY id DESC`).map((r) => ({
+      table, id: r.id, date: r.date || r.arrival_date || '', reason: r.voided, amount: r.amount ?? r.total ?? null,
+      currency: table === 'shipments' ? 'USD' : r.currency || 'EGP',
+      title: r.description || r.cargo_type || r.name || r.note || r.item || r.notes || '',
+      who: r.worker_id ? get('SELECT name FROM workers WHERE id=?', r.worker_id)?.name : r.party_id ? get('SELECT name FROM parties WHERE id=?', r.party_id)?.name : '',
+    })));
+  });
+  route('POST', '/trash/([a-z_]+)/(\\d+)/(restore|delete)', ({ user, params }) => {
+    adminOnly(user);
+    const [table, id, action] = params;
+    const row = trashed(table, Number(id));
+    return tx(() => {
+      if (action === 'restore') {
+        try { update(table, row.id, { voided: null }); } catch (e) { if (/UNIQUE/.test(e.message)) fail(409, 'فيه حضور متسجل للعامل ده في نفس اليوم'); throw e; }
+        if (table === 'stock') checkStock();
+      } else {
+        if (table === 'truck_movements') run('DELETE FROM truck_expenses WHERE truck_id=?', row.id);
+        run(`DELETE FROM ${table} WHERE id=?`, row.id);
+      }
+      log(user, action === 'restore' ? 'untrash' : 'delete', `${table}:${row.id}`, row);
+      return {};
+    });
+  });
 
   // ---------- الخادم ----------
   const STATIC = {
     '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'],
-    '/features.js': ['features.js', 'text/javascript; charset=utf-8'], '/excel.js': ['excel.js', 'text/javascript; charset=utf-8'],
+    '/features.js': ['features.js', 'text/javascript; charset=utf-8'], '/excel.js': ['excel.js', 'text/javascript; charset=utf-8'], '/workers.js': ['workers.js', 'text/javascript; charset=utf-8'],
     '/logo.png': ['logo.png', 'image/png'], '/icon.png': ['icon.png', 'image/png'],
     ...Object.fromEntries(['arabic-400', 'arabic-600', 'latin-400', 'latin-600'].map((f) => [`/plex-${f}.woff2`, [`plex-${f}.woff2`, 'font/woff2']])),
   };
@@ -666,7 +721,7 @@ function createApp(dbFile) {
         if (user.must_change && !['/api/me', '/api/password', '/api/logout'].includes(url.pathname)) fail(403, 'غير كلمة السر الأول');
       }
       const body = req.method === 'GET' ? {} : await readBody(req, user?.role === 'admin' ? r.rawLimit : 0);
-      const result = await r.handler({ req, res, url, user, body, token, id: match[1] ? Number(match[1]) : null });
+      const result = await r.handler({ req, res, url, user, body, token, id: match[1] ? Number(match[1]) : null, params: match.slice(1) });
       if (!res.writableEnded) { res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(result)); }
     } catch (e) {
       const status = e.status || 500;

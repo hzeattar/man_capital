@@ -128,6 +128,49 @@ CREATE TABLE IF NOT EXISTS memos (
   created_by INTEGER NOT NULL REFERENCES users(id),
   voided TEXT
 );
+CREATE TABLE IF NOT EXISTS workers (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT NOT NULL DEFAULT '',
+  job TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL CHECK (category IN ('fixed','seasonal','trip')),
+  pay TEXT NOT NULL CHECK (pay IN ('daily','weekly','monthly','trip')),
+  rate INTEGER NOT NULL CHECK (rate > 0),
+  work_days REAL NOT NULL DEFAULT 1,
+  overtime_rate INTEGER NOT NULL DEFAULT 0,
+  start_date TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_by INTEGER NOT NULL REFERENCES users(id)
+);
+CREATE TABLE IF NOT EXISTS attendance (
+  id INTEGER PRIMARY KEY,
+  worker_id INTEGER NOT NULL REFERENCES workers(id),
+  date TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('present','half','absent','leave')),
+  check_in TEXT NOT NULL DEFAULT '',
+  check_out TEXT NOT NULL DEFAULT '',
+  overtime REAL NOT NULL DEFAULT 0,
+  trips REAL NOT NULL DEFAULT 0,
+  pay TEXT NOT NULL,                 -- طريقة الحساب والأجر وقت التسجيل
+  rate INTEGER NOT NULL,
+  work_days REAL NOT NULL,
+  overtime_rate INTEGER NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS attendance_day ON attendance(worker_id, date) WHERE voided IS NULL;
+CREATE TABLE IF NOT EXISTS worker_payments (
+  id INTEGER PRIMARY KEY,
+  worker_id INTEGER NOT NULL REFERENCES workers(id),
+  date TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('pay','advance','bonus','deduction')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  notes TEXT NOT NULL DEFAULT '',
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  voided TEXT
+);
 CREATE TABLE IF NOT EXISTS audit (
   id INTEGER PRIMARY KEY,
   at TEXT NOT NULL,

@@ -39,7 +39,7 @@ const TYPES = { client: 'عميل (مستورد)', trader: 'عميل (مستور
 const PARTY_TYPE_OPTIONS = [['client', 'عميل (مستورد)'], ['supplier', 'مورد (شركة)']];
 const partyTypeOptions = (current) => [...PARTY_TYPE_OPTIONS, ...(current === 'trader' ? [['trader', 'عميل (مستورد)']] : [])];
 const SECTION_NAMES = { parties: 'العملاء والموردون', goods: 'فواتير البضائع', freight: 'النولون والبياتات', expenses: 'المصروفات النثرية', money: 'المبيعات والتحويلات',
-  usd: 'الدولار والاستيراد', trucks: 'حركة جرارات التصدير', custody: 'عهدة الاستيراد', stock: 'جرد المخزن والملاحظات', memos: 'بنود خارج الحسبة', reports: 'الملخص وكشوف الحساب' };
+  usd: 'الدولار والاستيراد', trucks: 'حركة جرارات التصدير', custody: 'عهدة الاستيراد', stock: 'جرد المخزن والملاحظات', memos: 'بنود خارج الحسبة', workers: 'العمال والأجور', reports: 'الملخص وكشوف الحساب' };
 
 const TRUCK_STAGES = [
   ['', 'لم تبدأ الحركة'], ['tunnel', 'منتظر نفق'], ['sinai_wait', 'منتظر التعتيق في مخزن أبناء سيناء'],
@@ -57,9 +57,10 @@ const letterhead = (extra) => h('div', { class: 'letterhead' }, h('img', { src: 
   h('div', null, h('b', null, COMPANY), 'تاريخ الطباعة: ' + today(), extra && h('div', null, extra)));
 const wrap = (v) => (Array.isArray(v) ? (v.flat(Infinity).some(Boolean) ? h('div', null, v) : '') : v);
 function table(cols, rows, { rowClass, foot, cls, emptyText = 'لا توجد بيانات بعد', latest } = {}) {
+  rows = rows.filter((r) => !r?.voided); // المحذوف مكانه «سلة المحذوفات» بس
   if (!rows.length) return h('div', { class: 'tablebox empty' }, emptyText);
   // الأحدث = آخر حاجة اتضافت (أكبر رقم)، وفي كشف الحساب المترتب بالتاريخ = آخر سطر
-  const live = rows.length > 1 ? rows.filter((r) => !r.voided) : [];
+  const live = rows.length > 1 ? rows : [];
   const newest = latest === 'last' ? live.at(-1) : live.reduce((a, r) => (typeof r.id === 'number' && !(a?.id > r.id) ? r : a), undefined);
   return h('div', { class: 'tablebox stack' + (cls ? ' ' + cls : '') }, h('table', null,
     h('thead', null, h('tr', null, cols.map((c) => h('th', { class: c.act ? 'act' : null }, c.t)))),
@@ -117,6 +118,7 @@ const exportSection = (name) => exporting(async () => {
 const exportAll = () => exporting(async () => {
   const sheets = accountSheets(await accountData());
   if (can('trucks')) sheets.push(...await truckData());
+  if (can('workers')) sheets.push(...await allWorkerSheets());
   collecting = sheets;
   try {
     for (const [key, , allowed, render] of PAGES) {
@@ -136,11 +138,12 @@ function field(f, value) {
 }
 function modal(title, content, onSave) {
   const err = h('div', { class: 'err' });
-  const save = h('button', { type: 'submit' }, 'حفظ');
+  const del = title.startsWith('حذف');
+  const save = h('button', { type: 'submit', class: del ? 'danger' : null }, del ? 'حذف' : 'حفظ');
   const dlg = h('dialog', null, h('form', {
     onsubmit: async (e) => {
       e.preventDefault(); err.textContent = ''; save.disabled = true;
-      try { await onSave(Object.fromEntries(new FormData(e.target))); dlg.close(); toast('تم الحفظ'); render(); }
+      try { await onSave(Object.fromEntries(new FormData(e.target))); dlg.close(); toast(del ? 'تم الحذف' : 'تم الحفظ'); render(); }
       catch (x) { err.textContent = x.message; save.disabled = false; }
     },
   }, h('h3', null, title), content, err, h('div', { class: 'actions' }, save, h('button', { type: 'button', class: 'ghost', onclick: () => dlg.close() }, 'إغلاق'))));
@@ -149,7 +152,8 @@ function modal(title, content, onSave) {
   dlg.showModal();
 }
 const form = (title, fields, values, onSave) => modal(title, h('div', { class: 'grid2' }, fields.map((f) => field(f, values[f.n]))), onSave);
-const voidModal = (path) => form('إلغاء الحركة (هتفضل ظاهرة في السجل)', [{ n: 'reason', t: 'سبب الإلغاء', req: true }], {}, (b) => api(path + '/void', 'POST', b));
+const voidModal = (path) => modal('حذف السطر ده؟', [h('p', null, 'هيختفي من الكشف ومن الإجماليات. المدير يقدر يرجعه من «سلة المحذوفات».'), field({ n: 'reason', t: 'سبب الحذف (اختياري)' })],
+  (b) => api(path + '/void', 'POST', { reason: b.reason.trim() || 'بدون سبب' }));
 
 const partyOptions = (selected, empty = '— بدون طرف —') => [['', empty], ...parties.filter((p) => p.active || p.id === selected).map((p) => [p.id, `${p.name} (${TYPES[p.type]})`])];
 
@@ -182,6 +186,8 @@ async function entriesPage(key) {
   const search = h('input', { placeholder: 'بحث بالبيان أو الطرف أو الملاحظات', 'aria-label': 'بحث' });
   const from = h('input', { type: 'date', 'aria-label': 'من تاريخ' });
   const to = h('input', { type: 'date', 'aria-label': 'إلى تاريخ' });
+  const partyNames = [...new Set(all.map((e) => e.party).filter(Boolean))].sort();
+  const who = h('select', { 'aria-label': 'العميل / المورد' }, h('option', { value: '' }, 'كل العملاء والموردين'), partyNames.map((n) => h('option', { value: n }, n)));
   const box = h('div');
   let shown = all;
   let shownSorted = all;
@@ -191,7 +197,7 @@ async function entriesPage(key) {
   const amountCol = (t) => ({ t, num: true, v: (e) => money(e.amount, page.cur) });
   const actionCol = { t: '', act: true, v: (e) => (e.voided || !edit) ? null : h('div', { class: 'actions' },
     h('button', { class: 'small ghost', onclick: () => entryForm(page, e) }, 'تعديل'),
-    h('button', { class: 'small danger', onclick: () => voidModal('/entries/' + e.id) }, 'إلغاء')) };
+    h('button', { class: 'small danger', onclick: () => voidModal('/entries/' + e.id) }, 'حذف')) };
   const columns = () => {
     const m = { t: 'م', num: true, v: (e, i) => e.ref || i + 1 };
     const d = { t: 'التاريخ', num: true, v: (e) => e.date || '—' };
@@ -215,12 +221,12 @@ async function entriesPage(key) {
     const own = { goods: 'goods', freight: 'freight', expenses: 'expense', money: 'receipt' }[key];
     const names = new Set(shown.map((e) => e.party).filter(Boolean));
     const sheets = accountSheets({ entries: shown, allowed: (k) => k === own, party: names.size === 1 ? [...names][0] : '' }).filter((x) => x.name !== 'الملخص العام');
-    saveWorkbook(`${page.title} ${today()}`, sheets);
+    saveWorkbook(`${page.title}${who.value ? ' ' + who.value : ''} ${today()}`, sheets);
   };
   const draw = () => {
     const s = search.value.trim();
     shown = all.filter((e) => (!s || `${e.description} ${e.party || ''} ${e.notes} ${KINDS[e.kind]}`.includes(s))
-      && (!from.value || e.date >= from.value) && (!to.value || e.date <= to.value));
+      && (!who.value || e.party === who.value) && (!from.value || e.date >= from.value) && (!to.value || e.date <= to.value));
     shownSorted = [...shown].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
     let running = 0;
     runningMap = new Map();
@@ -230,12 +236,12 @@ async function entriesPage(key) {
       h('div', { class: 'cards' }, totals.map(([k, t]) => h('div', { class: 'card key' }, h('span', null, 'إجمالي: ' + KINDS[k]), h('b', null, money(t, page.cur))))),
       table(columns(), shownSorted, { rowClass: (e) => (e.voided ? 'void' : null), emptyText: 'لا توجد حركات في هذا الكشف' }));
   };
-  [search, from, to].forEach((i) => i.addEventListener('input', draw));
+  [search, who, from, to].forEach((i) => i.addEventListener('input', draw));
   draw();
   return [
     head(page.sheet, edit && h('button', { onclick: () => entryForm(page) }, '+ إضافة'),
       h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
-    h('div', { class: 'filters' }, search, from, to), box,
+    h('div', { class: 'filters' }, search, partyNames.length > 1 && who, from, to), box,
   ];
 }
 const head = (title, ...actions) => h('div', { class: 'head' }, h('h2', null, title), h('div', { class: 'actions' }, actions));
@@ -350,13 +356,28 @@ async function statementPage(id) {
   const lineText = (l) => `${l.item}${l.pallets ? ' (' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}$`;
   const text = (r) => [r.description, r.notes && h('div', { class: 'sub' }, r.notes)];
   // كشف العميل بنفس تقسيمة ملف الحساب (للفترة المختارة)
-  const download = () => {
+  const sheets = () => {
     const rows = [...data.EGP.rows, ...data.USD.rows.map((r) => ({ ...r, currency: 'USD' }))];
     const ships = data.USD.rows.filter((r) => r.kind.startsWith('shipment_')).map((r) => ({ id: r.id, date: r.date, name: r.description, direction: r.kind.slice(9), lines: r.lines }));
-    saveWorkbook(`حساب ${data.party.name} ${today()}`, accountSheets({
+    return accountSheets({
       party: data.party.name, entries: rows.filter((r) => !r.kind.startsWith('shipment_')),
       shipments: data.USD.rows.length ? ships : undefined, openingEgp: data.EGP.opening, openingUsd: data.USD.opening,
-    }));
+    });
+  };
+  const download = () => saveWorkbook(`حساب ${data.party.name} ${today()}`, sheets());
+  // القسم المفتوح قدامك بس
+  const downloadTab = () => {
+    const key = activeTabs.statement;
+    const title = { summary: 'الملخص العام', freight: 'النولون والبياتات', goods: 'فواتير البضائع', expense: 'المصروفات النثرية', money: 'المبيعات والتحويلات', purchase: 'مشتريات وسداد الموردين', usd: 'الدولار والاستيراد' }[key];
+    let sheet = sheets().find((x) => x.name === title);
+    // الملخص لوحده: معادلاته بتشاور على شيتات مش موجودة، فبنسيب القيم بس
+    if (sheet && key === 'summary') sheet = { ...sheet, rows: sheet.rows.map((r) => r.map((c) => (c && typeof c === 'object' && c.f?.includes('!') ? { ...c, f: undefined } : c))) };
+    if (key === 'ledger') {
+      const rows = [['EGP', 'جنيه'], ['USD', 'دولار']].flatMap(([cur, name]) => data[cur].rows.map((r) => [r.date, r.description, name, r.signed > 0 ? r.signed / 100 : '', r.signed < 0 ? -r.signed / 100 : '', r.balance / 100]));
+      sheet = plainSheet('كشف تراكمي', ['التاريخ', 'البيان', 'العملة', mine ? 'عليك' : 'عليه', mine ? 'لك' : 'له', 'الرصيد'], rows, []);
+    }
+    if (!sheet) return toast('مفيش بيانات في القسم ده');
+    saveWorkbook(`${sheet.name} ${data.party.name} ${today()}`, [sheet]);
   };
   const draw = async () => {
     data = await api(`${base}?from=${from.value}&to=${to.value}`);
@@ -369,7 +390,7 @@ async function statementPage(id) {
       const edit = !mine && page && can(editLevel, 'edit');
       const actions = { t: '', act: true, v: (r) => h('div', { class: 'actions' },
         h('button', { class: 'small ghost', onclick: () => entryForm(page, r) }, 'تعديل'),
-        h('button', { class: 'small danger', onclick: () => voidModal('/entries/' + r.id) }, 'إلغاء')) };
+        h('button', { class: 'small danger', onclick: () => voidModal('/entries/' + r.id) }, 'حذف')) };
       const columns = edit ? [...cols, actions] : cols;
       const foot = columns.map((c, i) => (c.total ? c.total(rows) : i === 1 ? totalLabel : ''));
       return [
@@ -446,7 +467,7 @@ async function statementPage(id) {
   await draw();
   return [
     letterhead(period),
-    head('حساب ' + data.party.name, h('button', { class: 'ghost', onclick: () => print() }, 'طباعة / PDF'), h('button', { class: 'ghost', onclick: download }, 'تصدير إكسيل')),
+    head('حساب ' + data.party.name, h('button', { class: 'ghost', onclick: () => print() }, 'طباعة / PDF'), h('button', { class: 'ghost', onclick: download }, 'تصدير الحساب كله'), h('button', { class: 'ghost', onclick: downloadTab }, 'تصدير التاب المفتوح')),
     h('div', { class: 'filters' }, h('label', null, 'من تاريخ', from), h('label', null, 'إلى تاريخ', to)), box,
   ];
 }
@@ -505,7 +526,7 @@ async function shipmentsPage() {
       { t: 'النوع', v: (s) => KINDS['shipment_' + s.direction] }, { t: 'الطرف', v: (s) => s.party || '—' },
       { t: 'إجمالي الشرنك', num: true, v: (s) => s.lines.reduce((t, l) => t + l.qty, 0) }, { t: 'الإجمالي', num: true, v: (s) => money(s.total, 'USD') },
       ...(edit ? [{ t: '', act: true, v: (s) => s.voided ? null : h('div', { class: 'actions' },
-        h('button', { class: 'small ghost', onclick: () => shipmentForm(s) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal('/shipments/' + s.id) }, 'إلغاء')) }] : []),
+        h('button', { class: 'small ghost', onclick: () => shipmentForm(s) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal('/shipments/' + s.id) }, 'حذف')) }] : []),
     ], rows, { rowClass: (s) => (s.voided ? 'void' : null) }),
   ];
 }
@@ -545,7 +566,7 @@ async function simplePage(key) {
   fields.flatMap((f, i) => (f.money ? [i + 1] : []))));
   const list = table([{ t: 'م', num: true, v: (r, i) => i + 1 }, ...fields.map((f) => ({ t: f.t.replace(/ \(.*\)/, ''), num: f.type === 'number' || f.type === 'date', v: (r) => show(f, r) })),
       ...(edit ? [{ t: '', act: true, v: (r) => r.voided ? h('span', { class: 'sub' }, 'ملغى: ' + r.voided) : h('div', { class: 'actions' },
-        h('button', { class: 'small ghost', onclick: () => open(r) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal(`/${key}/${r.id}`) }, 'إلغاء')) }] : [])],
+        h('button', { class: 'small ghost', onclick: () => open(r) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal(`/${key}/${r.id}`) }, 'حذف')) }] : [])],
     rows, { rowClass: (r) => (r.voided ? 'void' : null) });
   return [
     head(title, edit && h('button', { onclick: () => open() }, '+ إضافة'), h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
@@ -611,7 +632,7 @@ async function trucksPage() {
         } }, TRUCK_STAGES.map(([v, t]) => h('option', { value: v, selected: v === m.stage }, t))) },
       ...(edit ? [{ t: '', act: true, v: (m) => m.voided ? h('span', { class: 'sub' }, 'ملغى') : h('div', { class: 'actions' },
         h('button', { class: 'small ghost', onclick: () => truckMovementForm(m) }, 'تعديل'),
-        h('button', { class: 'small danger', onclick: () => voidModal('/trucks/movements/' + m.id) }, 'إلغاء')) }] : []),
+        h('button', { class: 'small danger', onclick: () => voidModal('/trucks/movements/' + m.id) }, 'حذف')) }] : []),
     ], data.movements, { cls: 'wide', rowClass: (m) => m.voided ? 'void' : 'trk-' + (m.stage || 'none'), emptyText: 'لا توجد جرارات مسجلة بعد' })],
     ['warehouse', `مخزن تحت الإنشاء (${data.warehouse.filter((w) => !w.voided).length})`, [
     edit && h('div', { class: 'actions tab-add' }, h('button', { class: 'ghost', onclick: () => warehousePendingForm() }, '+ إضافة للرصيد')),
@@ -620,7 +641,7 @@ async function trucksPage() {
       { t: 'بيان / نوع حمولة الجرار', v: (w) => [w.cargo_type, w.notes && h('div', { class: 'sub' }, w.notes)] },
       ...(edit ? [{ t: '', act: true, v: (w) => w.voided ? h('span', { class: 'sub' }, 'ملغى') : h('div', { class: 'actions' },
         h('button', { class: 'small ghost', onclick: () => warehousePendingForm(w) }, 'تعديل'),
-        h('button', { class: 'small danger', onclick: () => voidModal('/trucks/warehouse/' + w.id) }, 'إلغاء')) }] : []),
+        h('button', { class: 'small danger', onclick: () => voidModal('/trucks/warehouse/' + w.id) }, 'حذف')) }] : []),
     ], data.warehouse, { rowClass: (w) => w.voided ? 'void' : null, emptyText: 'لا يوجد رصيد جرارات بالمخزن' })]],
     ]),
   ];
@@ -760,7 +781,7 @@ async function render() {
   if (!page) return main.replaceChildren(h('p', null, 'حسابك ملوش صلاحيات لسه. كلم المدير.'));
   try {
     if (me.role !== 'party') parties = await api('/party-names');
-    const content = await page[3]();
+    const content = await page[3](arg);
     if (seq !== renderSeq) return;
     main.replaceChildren(...content.filter(Boolean));
     showJump(main);
