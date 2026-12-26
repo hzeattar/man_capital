@@ -5,8 +5,8 @@ start = "node server.js"
 
 [services.man-capital.sqlite_paths]
 # النسخة المرفوعة وقت الاسترجاع، مؤقتة جنب القاعدة على نفس القرص
-"server.js:612:25@f16ef9b5aa44f6069c3a5de71fbc55bf090a715b6dc6ebeba64707f0b60feb91" = "/data/hesabat.db.restore"
-"db.js:195:18@d3884c3b23e28dba044c17b3ac26ce17f08ac2bfccaf5ad49b554f68e794c180" = "/data/hesabat.db"
+"server.js:718:25@d02baa3a22ab2d255b79bb6561f2edfc2ad587300d5719bc8d264474e6f38ed6" = "/data/hesabat.db.restore"
+"db.js:195:18@337f7b751a9828025992db9bccd521fa56c5e151493ea08f3bf95fb46ca2970a" = "/data/hesabat.db"
 
 [volumes.mc-data]
 service = "man-capital"
