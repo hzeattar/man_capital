@@ -105,6 +105,8 @@ function register(c) {
     need(user, 'workers', 'edit');
     const before = worker(id);
     const row = parseWorker(body);
+    // لو طريقة الحساب اتغيرت وأيام العمل لسه القديمة، بنرجع للرقم المعتاد للطريقة الجديدة
+    if (row.pay !== before.pay && (body.work_days === undefined || body.work_days === '' || Number(body.work_days) === before.work_days)) row.work_days = DEFAULT_DAYS[row.pay] || 1;
     update('workers', before.id, row);
     log(user, 'update', 'workers:' + before.id, { before, after: row });
     return {};
@@ -121,17 +123,19 @@ function register(c) {
   });
 
   // ---------- الحضور والانصراف ----------
-  // سطر واحد للعامل في اليوم: التسجيل تاني بيعدله
-  function saveAttendance(user, b) {
-    const w = worker(b.worker_id);
-    const day = date(b.date);
+  // سطر واحد للعامل في اليوم: التسجيل تاني بيعدل اللي اتبعت بس والباقي بيفضل زي ما هو
+  function saveAttendance(user, input) {
+    const w = worker(input.worker_id);
+    const day = date(input.date);
     const before = get('SELECT * FROM attendance WHERE worker_id=? AND date=? AND voided IS NULL', w.id, day);
+    const b = { ...before, ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)) };
     const status = oneOf(b.status || 'present', STATUS, 'الحالة');
     const row = {
       worker_id: w.id, date: day, status, check_in: time(b.check_in, 'وقت الحضور'), check_out: time(b.check_out, 'وقت الانصراف'),
       overtime: count(b.overtime, 'الساعات الإضافية', 24),
       trips: status === 'absent' || status === 'leave' ? 0 : count(b.trips, 'عدد الطلعات', 100), notes: str(b.notes, 'الملاحظات'),
     };
+    if ((before?.pay || w.pay) === 'trip' && (status === 'present' || status === 'half') && !row.trips) fail(400, `اكتب عدد طلعات ${w.name}`);
     if (before) {
       const same = Object.keys(row).every((k) => before[k] === row[k]);
       if (same) return before.id;

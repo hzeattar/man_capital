@@ -88,3 +88,52 @@ test('استرجاع نسخة فيها عمال وحضور', async () => {
   assert.strictEqual((await call('/workers/' + id)).total.balance, 15000);
   server.close();
 });
+
+test('الحماية من ضياع البيانات', async () => {
+  const { createApp } = require('../server');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'f-'));
+  const server = createApp(path.join(dir, 't.db'));
+  await new Promise((r) => server.listen(0, r));
+  const base = `http://127.0.0.1:${server.address().port}/api`;
+  let cookie = '';
+  const call = async (p, method = 'GET', body, expect = 200) => {
+    const res = await fetch(base + p, { method, headers: { 'X-App': '1', 'Content-Type': 'application/json', cookie }, body: body && JSON.stringify(body) });
+    cookie = res.headers.get('set-cookie')?.split(';')[0] || cookie;
+    const data = await res.json();
+    assert.strictEqual(res.status, expect, `${method} ${p} → ${res.status} ${data.error || ''}`);
+    return data;
+  };
+  await call('/login', 'POST', { username: 'admin', password: 'admin-pass-123' });
+  await call('/password', 'POST', { current: 'admin-pass-123', next: 'admin-pass-456' });
+
+  // الملاحظة الداخلية بتفضل
+  const entry = { date: '2026-12-01', kind: 'expense', amount: 10, description: 'أ', internal: 'سر' };
+  const { id: e } = await call('/entries', 'POST', entry);
+  await call('/entries/' + e, 'PUT', { ...entry, internal: undefined, amount: 20 });
+  assert.strictEqual((await call('/entries'))[0].internal, 'سر');
+
+  // تغيير طريقة الحساب بيظبط أيام العمل
+  const w = { name: 'علي', category: 'fixed', pay: 'daily', rate: 100, work_days: 1 };
+  const { id } = await call('/workers', 'POST', w);
+  await call('/workers/' + id, 'PUT', { ...w, pay: 'monthly', rate: 5200 });
+  assert.strictEqual((await call('/workers/' + id)).worker.work_days, 26);
+
+  // تعديل يوم متسجل مبيمسحش الباقي
+  await call('/attendance', 'POST', { worker_id: id, date: '2026-12-02', status: 'half', check_in: '08:00', overtime: 3 });
+  await call('/attendance', 'POST', { worker_id: id, date: '2026-12-02', check_out: '17:00' });
+  const [a] = (await call('/workers/' + id)).attendance;
+  assert.deepStrictEqual([a.status, a.check_in, a.check_out, a.overtime], ['half', '08:00', '17:00', 3]);
+
+  await call('/shipments', 'POST', { date: '2026-12-01', name: 'x', direction: 'sale', lines: [{ item: 'a', qty: 1e7, price: 1e7 }] }, 400);
+
+  // مصروف جرار محذوف ميدخلش في الأرباح، وتفريغ السلة يكمل للآخر
+  const { id: truck } = await call('/trucks/movements', 'POST', { cargo_type: 'رز' });
+  const { id: x } = await call('/truck-expenses', 'POST', { truck_id: truck, date: '2026-12-01', kind: 'road', amount: 70, note: 'طريق' });
+  await call(`/truck-expenses/${x}/void`, 'POST', { reason: 'ن' });
+  await call('/truck-expenses', 'POST', { truck_id: truck, date: '2026-12-01', kind: 'road', amount: 30, note: 'ميزان' });
+  await call(`/trucks/movements/${truck}/void`, 'POST', { reason: 'ن' });
+  assert.strictEqual((await call('/profit')).truck_expenses, 0);
+  assert.strictEqual((await call('/trash/empty', 'POST')).deleted, 2);
+  assert.strictEqual((await call('/trash')).length, 0);
+  server.close();
+});

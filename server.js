@@ -29,6 +29,7 @@ const num = (v, label) => {
   if (!Number.isFinite(n) || Math.abs(n) > 1e11) fail(400, `${label} غير صحيح`);
   return n;
 };
+const MAX_MONEY = 1e11; // جنيه أو دولار
 const cents = (v, label) => Math.round(num(v, label) * 100);
 const positiveCents = (v, label) => { const c = cents(v, label); if (c <= 0) fail(400, `${label} لازم يكون أكبر من صفر`); return c; };
 const date = (v) => {
@@ -186,8 +187,10 @@ function createApp(dbFile) {
       const l = raw || {};
       const qty = num(l.qty, 'الكمية'), price = num(l.price, 'السعر');
       if (qty <= 0 || price <= 0) fail(400, 'الكمية والسعر لازم أكبر من صفر');
+      if (qty * price > MAX_MONEY) fail(400, 'قيمة الصنف كبيرة جداً');
       return { item: str(l.item, 'الصنف', { required: true }), pallets: str(l.pallets, 'البالتات', { max: 100 }), qty, price, total: Math.round(Number((qty * price * 100).toFixed(6))) };
     });
+    if (lines.reduce((t, l) => t + l.total, 0) > MAX_MONEY * 100) fail(400, 'إجمالي الجرار كبير جداً');
     return { lines, head: { date: date(b.date), name: str(b.name, 'اسم الجرار', { required: true, max: 200 }), direction: oneOf(b.direction, ['sale', 'purchase'], 'النوع'),
       party_id: partyRef(b.party_id), notes: str(b.notes, 'الملاحظات'), total: lines.reduce((t, l) => t + l.total, 0) } };
   };
@@ -423,6 +426,7 @@ function createApp(dbFile) {
     need(user, sectionOf(before.kind, before.currency), 'edit');
     const row = parseEntry(body);
     need(user, sectionOf(row.kind, row.currency), 'edit');
+    if (body.internal === undefined) row.internal = before.internal;
     update('entries', id, row);
     log(user, 'update', 'entries:' + id, { before, after: row });
     return {};
@@ -614,6 +618,9 @@ function createApp(dbFile) {
         open(tmp).close(); // يرقي النسخ القديمة لنفس شكل القاعدة الحالية
       } catch { fail(400, 'النسخة دي تالفة أو ناقصة، مفيش حاجة اتغيرت'); }
       db.exec(`VACUUM INTO ${quoted(`${dbFile}.before-restore-${stamp}`)}`);
+      // بنحتفظ بآخر 5 نسخ «قبل الاسترجاع» عشان القرص ميتمليش
+      const prefix = path.basename(dbFile) + '.before-restore-';
+      for (const old of fs.readdirSync(path.dirname(dbFile)).filter((f) => f.startsWith(prefix)).sort().slice(0, -5)) fs.rmSync(path.join(path.dirname(dbFile), old));
       const tables = all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").map((t) => t.name);
       const counts = {};
       db.exec('PRAGMA foreign_keys = OFF');
@@ -649,6 +656,16 @@ function createApp(dbFile) {
     const row = existing(table, id);
     return row.voided ? row : fail(409, 'السطر ده مش محذوف');
   };
+  function removeForever(user, table, row) {
+    const detail = { ...row };
+    if (table === 'truck_movements') {
+      detail.expenses = all('SELECT * FROM truck_expenses WHERE truck_id=?', row.id);
+      run('DELETE FROM truck_expenses WHERE truck_id=?', row.id);
+    }
+    if (table === 'shipments') detail.lines = all('SELECT item,pallets,qty,price,total FROM shipment_lines WHERE shipment_id=?', row.id);
+    run(`DELETE FROM ${table} WHERE id=?`, row.id);
+    log(user, 'delete', `${table}:${row.id}`, detail);
+  }
   route('GET', '/trash', ({ user }) => {
     adminOnly(user);
     return TRASH.flatMap((table) => all(`SELECT * FROM ${table} WHERE voided IS NOT NULL ORDER BY id DESC`).map((r) => ({
@@ -667,11 +684,22 @@ function createApp(dbFile) {
         try { update(table, row.id, { voided: null }); } catch (e) { if (/UNIQUE/.test(e.message)) fail(409, 'فيه حضور متسجل للعامل ده في نفس اليوم'); throw e; }
         if (table === 'stock') checkStock();
       } else {
-        if (table === 'truck_movements') run('DELETE FROM truck_expenses WHERE truck_id=?', row.id);
-        run(`DELETE FROM ${table} WHERE id=?`, row.id);
+        removeForever(user, table, row);
+        return {};
       }
-      log(user, action === 'restore' ? 'untrash' : 'delete', `${table}:${row.id}`, row);
+      log(user, 'untrash', `${table}:${row.id}`, row);
       return {};
+    });
+  });
+  route('POST', '/trash/empty', ({ user }) => {
+    adminOnly(user);
+    return tx(() => {
+      let deleted = 0;
+      // مصروفات الجرارات قبل الجرارات عشان كل سطر يتسجل لوحده
+      for (const table of [...TRASH].sort((a, b) => (b === 'truck_expenses') - (a === 'truck_expenses'))) {
+        for (const row of all(`SELECT * FROM ${table} WHERE voided IS NOT NULL`)) { removeForever(user, table, row); deleted += 1; }
+      }
+      return { deleted };
     });
   });
 

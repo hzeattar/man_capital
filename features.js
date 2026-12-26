@@ -84,7 +84,7 @@ function register(c) {
       goods: entry('goods'), freight: entry('freight'), expense: entry('expense'), purchase: entry('purchase'),
       usd_sales: ship('sale'), usd_imports: ship('purchase'),
       transfer_fees: sum("SELECT SUM(amount) t FROM custody WHERE kind=? AND voided IS NULL AND date BETWEEN ? AND ?", 'fee'),
-      truck_expenses: sum('SELECT SUM(amount) t FROM truck_expenses WHERE voided IS NULL AND date BETWEEN ? AND ?'),
+      truck_expenses: sum('SELECT SUM(x.amount) t FROM truck_expenses x JOIN truck_movements m ON m.id=x.truck_id WHERE x.voided IS NULL AND m.voided IS NULL AND x.date BETWEEN ? AND ?'),
       wages: c.staff.cost(from, to),
     };
   });

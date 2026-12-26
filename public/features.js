@@ -275,11 +275,13 @@ async function profitPage() {
     cost += extra;
     const net = income - cost;
     const fmt = (v) => money(Math.round(v * 100), 'EGP');
+    // من غير تكلفة بضاعة الرقم مش «ربح»، فمنسميهوش كده ولا نطلع له هامش
+    const noGoodsCost = income > 0 && !extra && !Number(inputs.purchase.value) && !Number(inputs.usd_imports.value);
     result.replaceChildren(needRate ? h('p', { class: 'err' }, 'اكتب سعر الدولار عشان مبالغ الدولار تدخل في الحسبة') : '',
-      income > 0 && !extra && !Number(inputs.purchase.value) && !Number(inputs.usd_imports.value) ? h('p', { class: 'err' }, 'مفيش تكلفة بضاعة مسجلة، فالربح ده أعلى من الحقيقي. اكتبها في «تكاليف تانية».') : '',
+      noGoodsCost ? h('p', { class: 'err' }, 'تكلفة البضاعة مش متسجلة، فالرقم اللي تحت مش الربح. اكتبها في «تكاليف تانية» أو سجل مشتريات الموردين.') : '',
       h('div', { class: 'cards' }, card('إجمالي الإيرادات', fmt(income)), card('إجمالي التكاليف', fmt(cost))),
-      h('div', { class: 'net ' + (net < 0 ? 'loss' : 'gain') }, h('span', null, net < 0 ? 'صافي الخسارة' : 'صافي الربح'), h('b', null, fmt(Math.abs(net))),
-        income > 0 && h('span', null, `هامش ${((net / income) * 100).toFixed(1)}%`)));
+      h('div', { class: 'net ' + (net < 0 ? 'loss' : 'gain') }, h('span', null, net < 0 ? 'صافي الخسارة' : noGoodsCost ? 'الإيرادات ناقص المصاريف (قبل تكلفة البضاعة)' : 'صافي الربح'), h('b', null, fmt(Math.abs(net))),
+        income > 0 && !noGoodsCost && h('span', null, `هامش ${((net / income) * 100).toFixed(1)}%`)));
   };
   const line = ([key, label, , cur]) => {
     checks[key] = h('input', { type: 'checkbox', onchange: calc });

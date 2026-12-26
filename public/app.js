@@ -165,7 +165,11 @@ const ENTRY_PAGES = {
   money: { title: 'المبيعات والتحويلات', sheet: 'كشف المبيعات والتحويلات الواردة', section: 'money', kinds: ['receipt', 'paid'], cur: 'EGP' },
   usdpay: { title: 'مدفوعات الدولار', sheet: 'تسوية السداد بحساب الدولار', section: 'usd', kinds: ['receipt', 'paid'], cur: 'USD' },
 };
-function entryForm(page, e) {
+async function entryForm(page, e) {
+  // سطور كشف الحساب ناقصة الملاحظة الداخلية، فبنجيب السطر كامل قبل التعديل
+  if (e?.id && e.internal === undefined) {
+    try { e = (await api('/entries')).find((x) => x.id === e.id) || e; } catch (x) { return toast(x.message); }
+  }
   form(e?.id ? 'تعديل سطر' : 'سطر جديد', [
     { n: 'date', t: 'التاريخ', type: 'date' },
     { n: 'ref', t: 'رقم البند (م) - اختياري' },

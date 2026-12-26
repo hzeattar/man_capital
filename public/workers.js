@@ -36,7 +36,10 @@ function paymentForm(workers, workerId) {
     { n: 'notes', t: 'ملاحظات' },
   ], { worker_id: workerId }, (b) => api('/worker-payments', 'POST', b));
 }
-function attendanceForm(w, row) {
+function attendanceForm(w, row, records = []) {
+  const blank = { status: 'present', check_in: wNow(), trips: w.pay === 'trip' ? 1 : '' };
+  const saved = (day) => records.find((a) => a.date === day);
+  row ||= saved(today());
   form(`حضور وانصراف: ${w.name}`, [
     { n: 'date', t: 'التاريخ', type: 'date', req: true },
     { n: 'status', t: 'الحالة', options: wOptions(W_STATUS) },
@@ -45,7 +48,13 @@ function attendanceForm(w, row) {
     { n: 'overtime', t: 'ساعات إضافية', type: 'number' },
     { n: 'trips', t: 'عدد الطلعات', type: 'number' },
     { n: 'notes', t: 'ملاحظات' },
-  ], row || { status: 'present', check_in: wNow() }, (b) => api('/attendance', 'POST', { ...b, worker_id: w.id }));
+  ], row || { date: today(), ...blank }, (b) => api('/attendance', 'POST', { ...b, worker_id: w.id }));
+  // لو اختار يوم متسجل قبل كده، نعرض بياناته بدل ما نمسحها
+  const el = [...document.querySelectorAll('dialog form')].at(-1).elements;
+  el.date.addEventListener('change', () => {
+    const values = saved(el.date.value) || { ...blank, check_in: '' };
+    for (const n of ['status', 'check_in', 'check_out', 'overtime', 'trips', 'notes']) el[n].value = values[n] || '';
+  });
 }
 
 // ---------- التصدير ----------
@@ -121,13 +130,16 @@ async function attendanceBoard(workers, edit) {
   if (!workers.length) return h('div', { class: 'tablebox empty' }, 'ضيف العمال الأول');
   const day = h('input', { type: 'date', value: today(), 'aria-label': 'تاريخ الكشف' });
   const box = h('div', { class: 'attendance' });
-  let lines = [];
+  let lines = [], asked = 0, ready = false;
   const load = async () => {
-    const saved = new Map((await api('/attendance?date=' + day.value)).map((a) => [a.worker_id, a]));
+    const turn = ++asked, wanted = day.value;
+    ready = false;
+    const saved = new Map((await api('/attendance?date=' + wanted)).map((a) => [a.worker_id, a]));
+    if (turn !== asked) return; // التاريخ اتغير والطلب ده بقى قديم
     lines = workers.map((w) => {
       const a = saved.get(w.id) || {};
       const input = (label, attrs) => h('label', null, label, h('input', { ...attrs, disabled: !edit }));
-      const status = h('select', { disabled: !edit, 'aria-label': 'حالة ' + w.name }, h('option', { value: '' }, 'لم يسجل'), wOptions(W_STATUS).map(([v, t]) => h('option', { value: v, selected: v === a.status }, t)));
+      const status = h('select', { disabled: !edit, 'aria-label': 'حالة ' + w.name }, h('option', { value: '', disabled: !!a.id }, 'لم يسجل'), wOptions(W_STATUS).map(([v, t]) => h('option', { value: v, selected: v === a.status }, t)));
       const checkIn = h('input', { type: 'time', value: a.check_in || '', disabled: !edit });
       const checkOut = h('input', { type: 'time', value: a.check_out || '', disabled: !edit });
       const overtime = input('ساعات إضافية', { type: 'number', step: 'any', min: 0, value: a.overtime || '' });
@@ -148,10 +160,12 @@ async function attendanceBoard(workers, edit) {
       return { el, present, value };
     });
     box.replaceChildren(...lines.map((l) => l.el));
+    ready = true;
   };
   day.addEventListener('change', () => load().catch((e) => toast(e.message)));
   await load();
   const save = async (ev) => {
+    if (!ready) return toast('استنى الكشف يحمل');
     const rows = lines.map((l) => l.value()).filter(Boolean);
     if (!rows.length) return toast('اختار حالة عامل واحد على الأقل');
     ev.target.disabled = true;
@@ -196,7 +210,7 @@ async function workerPage(id) {
         { t: 'ساعات إضافية', num: true, v: (a) => a.overtime || '' }, { t: 'الطلعات', num: true, v: (a) => a.trips || '' },
         { t: 'القيمة', num: true, v: (a) => money(a.value, 'EGP') },
         ...(edit ? [{ t: '', act: true, v: (a) => h('div', { class: 'actions' },
-          h('button', { class: 'small ghost', onclick: () => attendanceForm(w, a) }, 'تعديل'),
+          h('button', { class: 'small ghost', onclick: () => attendanceForm(w, a, data.attendance) }, 'تعديل'),
           h('button', { class: 'small danger', onclick: () => voidModal('/attendance/' + a.id) }, 'حذف')) }] : []),
       ], attendance, { emptyText: 'لا يوجد حضور مسجل', latest: 'last' }),
       h('h3', null, 'القبض والسلف والمكافآت والخصومات'),
@@ -214,7 +228,7 @@ async function workerPage(id) {
   return [
     letterhead(period),
     head('حساب العامل ' + w.name,
-      edit && h('button', { onclick: () => attendanceForm(w) }, '+ حضور'),
+      edit && h('button', { onclick: () => attendanceForm(w, null, data.attendance) }, '+ حضور'),
       edit && h('button', { class: 'ghost', onclick: () => paymentForm([w], w.id) }, '+ قبض / سلفة'),
       h('button', { class: 'ghost', onclick: () => print() }, 'طباعة / PDF'),
       h('button', { class: 'ghost', onclick: download }, 'تصدير إكسيل'),
@@ -240,7 +254,7 @@ async function trashPage() {
   };
   const forever = (list) => modal(list.length > 1 ? `حذف ${list.length} سطر نهائياً؟` : 'حذف نهائي؟',
     h('p', null, 'مش هتقدر ترجعه تاني من هنا. سجل العمليات هيحتفظ بنسخة من البيانات.'),
-    async () => { for (const r of list) await api(`/trash/${r.table}/${r.id}/delete`, 'POST'); });
+    () => (list.length > 1 ? api('/trash/empty', 'POST') : api(`/trash/${list[0].table}/${list[0].id}/delete`, 'POST')));
   return [
     head('سلة المحذوفات', rows.length ? h('button', { class: 'danger', onclick: () => forever(rows) }, 'تفريغ السلة') : null),
     h('p', { class: 'sub' }, 'أي حاجة بتحذفها بتختفي من الكشوف والحسابات وتيجي هنا. تقدر ترجعها أو تحذفها نهائياً.'),
