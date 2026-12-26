@@ -55,16 +55,19 @@ function register(c) {
   });
 
   // ---------- الرسوم البيانية ----------
+  // سطور الجنيه + فواتير الجنيه
+  const EGP_ROWS = `(SELECT date, kind, amount FROM entries WHERE voided IS NULL AND currency='EGP'
+    UNION ALL SELECT date, CASE direction WHEN 'sale' THEN 'goods' ELSE 'purchase' END, total FROM shipments WHERE voided IS NULL AND currency='EGP')`;
   route('GET', '/charts', ({ user }) => {
     need(user, 'reports');
     const months = all(`SELECT substr(date,1,7) month,
         SUM(CASE WHEN kind IN ('goods','freight','expense') THEN amount ELSE 0 END) outgoing,
         SUM(CASE WHEN kind='receipt' THEN amount ELSE 0 END) received
-      FROM entries WHERE voided IS NULL AND currency='EGP' AND date<>'' GROUP BY month ORDER BY month DESC LIMIT 12`).reverse();
+      FROM ${EGP_ROWS} WHERE date<>'' GROUP BY month ORDER BY month DESC LIMIT 12`).reverse();
     const undated = get(`SELECT COUNT(*) count,
         COALESCE(SUM(CASE WHEN kind IN ('goods','freight','expense') THEN amount ELSE 0 END),0) outgoing,
         COALESCE(SUM(CASE WHEN kind='receipt' THEN amount ELSE 0 END),0) received
-      FROM entries WHERE voided IS NULL AND currency='EGP' AND date='' AND kind IN ('goods','freight','expense','receipt')`);
+      FROM ${EGP_ROWS} WHERE date='' AND kind IN ('goods','freight','expense','receipt')`);
     const s = summary();
     const balances = partyBalances().filter((p) => p.balance_egp > 0).sort((a, b) => b.balance_egp - a.balance_egp).slice(0, 6)
       .map((p) => ({ id: p.id, name: p.name, value: p.balance_egp }));
@@ -79,9 +82,9 @@ function register(c) {
     const to = url.searchParams.get('to') ? date(url.searchParams.get('to')) : '9999-99-99';
     const sum = (sql, ...a) => get(sql, ...a, from, to).t || 0;
     const entry = (kind) => sum("SELECT SUM(amount) t FROM entries WHERE kind=? AND currency='EGP' AND voided IS NULL AND date BETWEEN ? AND ?", kind);
-    const ship = (d) => sum('SELECT SUM(total) t FROM shipments WHERE direction=? AND voided IS NULL AND date BETWEEN ? AND ?', d);
+    const ship = (d, currency = 'USD') => sum('SELECT SUM(total) t FROM shipments WHERE direction=? AND currency=? AND voided IS NULL AND date BETWEEN ? AND ?', d, currency);
     return {
-      goods: entry('goods'), freight: entry('freight'), expense: entry('expense'), purchase: entry('purchase'),
+      goods: entry('goods') + ship('sale', 'EGP'), freight: entry('freight'), expense: entry('expense'), purchase: entry('purchase') + ship('purchase', 'EGP'),
       usd_sales: ship('sale'), usd_imports: ship('purchase'),
       transfer_fees: sum("SELECT SUM(amount) t FROM custody WHERE kind=? AND voided IS NULL AND date BETWEEN ? AND ?", 'fee'),
       truck_expenses: sum('SELECT SUM(x.amount) t FROM truck_expenses x JOIN truck_movements m ON m.id=x.truck_id WHERE x.voided IS NULL AND m.voided IS NULL AND x.date BETWEEN ? AND ?'),
@@ -121,18 +124,23 @@ function register(c) {
       data.parties = all('SELECT id record,name,type,phone,notes,active FROM parties ORDER BY name');
     }
     if (entries.length) data.entries = readable(numbered(entries));
-    if (can(user, 'usd')) {
+    const loads = all(`SELECT l.*, t.cargo_type truck FROM truck_loads l JOIN truck_movements t ON t.id=l.truck_id WHERE t.voided IS NULL`);
+    const onTrucks = (key, id) => { const mine = loads.filter((l) => l[key] === id); return mine.length ? { trucks: mine.map((l) => ({ truck_record: l.truck_id, truck: l.truck, tons: l.tons })) } : {}; };
+    if (data.entries) data.entries = data.entries.map((e) => ({ ...e, ...onTrucks('entry_id', e.record) }));
+    if (can(user, 'usd') || can(user, 'goods')) {
       const lines = all('SELECT * FROM shipment_lines');
       // سعر السطر متخزن بالدولار، وإجماليه بالسنت
-      data.shipments = all('SELECT s.*, p.name party FROM shipments s LEFT JOIN parties p ON p.id=s.party_id WHERE s.voided IS NULL')
-        .map((s) => ({ record: s.id, ...readable(s), lines: lines.filter((l) => l.shipment_id === s.id).map((l) => ({ item: l.item, pallets: l.pallets, qty: l.qty, price: l.price, total: money(l.total) })) }));
+      data.invoices = all('SELECT s.*, p.name party FROM shipments s LEFT JOIN parties p ON p.id=s.party_id WHERE s.voided IS NULL')
+        .filter((s) => can(user, s.currency === 'EGP' ? 'goods' : 'usd'))
+        .map((s) => ({ record: s.id, ...readable(s), ...onTrucks('shipment_id', s.id), lines: lines.filter((l) => l.shipment_id === s.id).map((l) => ({ item: l.item, pallets: l.pallets, qty: l.qty, price: l.price, total: money(l.total) })) }));
     }
     if (can(user, 'trucks')) {
       const spent = all('SELECT * FROM truck_expenses WHERE voided IS NULL');
       data.trucks = all('SELECT * FROM truck_movements WHERE voided IS NULL ORDER BY id').map((t) => {
         const d = durations(t);
         const mine = spent.filter((x) => x.truck_id === t.id);
-        return { record: t.id, ...readable(t), stage_code: t.stage, waiting_hours: Object.fromEntries(Object.entries(d.times).map(([k, v]) => [k, hours(v)])), total_waiting_hours: hours(d.total),
+        const tons = loads.filter((l) => l.truck_id === t.id).reduce((a, l) => a + l.tons, 0);
+        return { record: t.id, ...readable(t), ...(tons ? { tons } : {}), stage_code: t.stage, waiting_hours: Object.fromEntries(Object.entries(d.times).map(([k, v]) => [k, hours(v)])), total_waiting_hours: hours(d.total),
           expenses: mine.map((x) => ({ record: x.id, date: x.date, kind: x.kind, amount: money(x.amount), note: x.note })), expenses_total: money(mine.reduce((a, x) => a + x.amount, 0)) };
       });
       data.warehouse_pending = all('SELECT id record,cargo_type,notes FROM warehouse_pending WHERE voided IS NULL');

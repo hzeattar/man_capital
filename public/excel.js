@@ -108,6 +108,15 @@ const refTo = (sheet, cell, value) => ({ v: value, f: `'${sheet}'!${cell}` });
 const byRef = (a, b) => (parseFloat(a.ref) || Infinity) - (parseFloat(b.ref) || Infinity) || a.id - b.id;
 const serial = (e, i) => (e.ref ? (Number.isFinite(Number(e.ref)) ? Number(e.ref) : e.ref) : i + 1);
 
+// ---------- الفواتير ----------
+const invoiceLines = (s) => (s.lines || []).map((l) => `${l.item}${l.pallets ? ' (' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}`).join('، ');
+const truckText = (x) => (x.trucks?.length ? 'على جرار: ' + x.trucks.map((t) => `${t.truck} (${t.tons} طن)`).join(' + ') : '');
+// العنوان التلقائي هو أسماء الأصناف، فمنكررهوش
+const invoiceTitle = (name, s) => (name === (s.lines || []).map((l) => l.item).join(' + ') ? invoiceLines(s) : `${name}: ${invoiceLines(s)}`);
+// فاتورة الجنيه بتتعرض وتتصدر مع سطور البضائع / المشتريات
+const asEntry = (s) => ({ id: s.id, invoice: true, raw: s, date: s.date, kind: s.direction === 'sale' ? 'goods' : 'purchase', currency: 'EGP', amount: s.total,
+  party: s.party, party_id: s.party_id, description: invoiceTitle(s.name, s), notes: s.notes, method: '', ref: '', trucks: s.trucks });
+
 // ---------- ملف الحساب ----------
 const JOURNAL_SHEETS = [
   { key: 'freight', name: 'النولون والبياتات', title: 'كشف حساب النولون والبياتات والمصاريف التشغيلية', kinds: ['freight'], label: 'إجمالي النولون والبياتات', running: true },
@@ -164,7 +173,7 @@ function dollarSheet({ shipments, usdEntries, custody, stamp }) {
         const last = rows.length;
         const qty = s.lines.reduce((a, l) => a + l.qty, 0), value = s.lines.reduce((a, l) => a + l.total, 0);
         all += value;
-        rows.push([total('إجمالي ' + s.name), total(''), total(''), sumOf('D', first, last, qty), total(''), sumOf('F', first, last, toPounds(value))]);
+        rows.push([total('إجمالي ' + s.name + (truckText(s) ? ' — ' + truckText(s) : '')), total(''), total(''), sumOf('D', first, last, qty), total(''), sumOf('F', first, last, toPounds(value))]);
         totals.push({ row: rows.length, name: s.name, value: toPounds(value) });
       }
       if (!totals.length) return null;
@@ -216,7 +225,10 @@ function dollarSheet({ shipments, usdEntries, custody, stamp }) {
 function accountSheets(data) {
   const stamp = slash(today());
   const live = (list) => list?.filter((x) => !x.voided);
-  const entries = live(data.entries) || [];
+  const egpInvoices = (live(data.shipments) || []).filter((s) => s.currency === 'EGP').map(asEntry);
+  const dollars = data.shipments && data.usd !== false ? live(data.shipments).filter((s) => s.currency !== 'EGP') : undefined;
+  const entries = [...(live(data.entries) || []), ...egpInvoices]
+    .map((e) => (e.trucks?.length ? { ...e, description: `${e.description} — ${truckText(e)}` } : e));
   const allowed = data.allowed || (() => true);
   const books = {};
   for (const j of JOURNAL_SHEETS) {
@@ -224,8 +236,8 @@ function accountSheets(data) {
     if (j.supplier ? !list.length : !allowed(j.key)) continue;
     books[j.key] = journalSheet(j, list, { party: data.party, stamp });
   }
-  const usd = data.shipments || data.custody ? dollarSheet({
-    shipments: live(data.shipments), usdEntries: data.shipments && entries.filter((e) => e.currency === 'USD'), custody: live(data.custody), stamp,
+  const usd = dollars || data.custody ? dollarSheet({
+    shipments: dollars, usdEntries: dollars && entries.filter((e) => e.currency === 'USD'), custody: live(data.custody), stamp,
   }) : null;
 
   const rows = [titleRow(`ملخص الموقف المالي العام${data.party ? ' - حساب ' + data.party : ''} (تحديث ${stamp})`, 3), headRow('البند / البيان', 'القيمة', 'ملاحظات وتفاصيل')];
@@ -253,7 +265,7 @@ function accountSheets(data) {
   if (complete) add('إجمالي المطلوب (الرصيد المتبقي المستحق)', { v: out - books.receipt.value, f: `B${outRow}-B${inRow}` }, 'الصادر - الوارد', true);
   if (books.supplier) add('مشتريات وسداد الموردين', 'التفاصيل في شيت «مشتريات وسداد الموردين»', 'خارج الصادر العام');
 
-  if (usd?.sheet && data.shipments) {
+  if (usd?.sheet && dollars) {
     const name = usd.sheet.name;
     section('ثانياً: الموقف المالي بالدولار الأمريكي ($ - مستقل تماماً)');
     if (data.openingUsd) add('رصيد أول المدة بالدولار', toPounds(data.openingUsd));
@@ -346,7 +358,13 @@ function truckSheets({ movements, warehouse }, expenses = []) {
     extra.push([], headRow('م', 'الجرار', 'التاريخ', 'النوع', 'بيان المصروف', 'المبلغ (جنيه)'));
     spent.forEach((x, i) => extra.push([i + 1, names.get(x.truck_id) || '', slash(x.date), { road: 'طريق', scales: 'موازين', other: 'أخرى' }[x.kind], x.note, toPounds(x.amount)]));
   }
-  return [main, { name: 'ملخص موقف وحركة جرارات التصدير', freeze: 3, widths: [40, 12, 50], rows: summary },
+  const cargo = [titleRow('الفواتير والأطنان على الجرارات', 6), headRow('م', 'الجرار', 'العميل / المورد', 'الفاتورة', 'الأطنان', 'التنسيق')];
+  trucks.forEach((m, i) => {
+    for (const l of m.loads?.length ? m.loads : [null]) cargo.push([i + 1, m.cargo_type, l?.party || '', l?.name || (l ? '' : 'من غير فاتورة'), l ? l.tons : '', m.coordination]);
+  });
+  const lastLoad = cargo.length;
+  cargo.push([total('-'), total('الإجمالي'), total(''), total(''), sumOf('E', 3, lastLoad, Math.round(trucks.reduce((a, m) => a + (m.loads || []).reduce((t, l) => t + l.tons, 0), 0) * 1000) / 1000), total('')]);
+  return [main, { name: 'الفواتير والأطنان', freeze: 2, widths: [6, 42, 24, 50, 12, 18], rows: cargo }, { name: 'ملخص موقف وحركة جرارات التصدير', freeze: 3, widths: [40, 12, 50], rows: summary },
     { name: 'مدة الانتظار والمصروفات', freeze: 2, widths: [6, 42, 16, 20, 16, 18, 16, 14, 14, 20], rows: extra }];
 }
 

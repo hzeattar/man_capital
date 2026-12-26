@@ -202,6 +202,16 @@ function open(file) {
     db.exec("ALTER TABLE truck_movements ADD COLUMN stage_times TEXT NOT NULL DEFAULT '{}'");
     db.prepare("UPDATE truck_movements SET stage_since=? WHERE stage IN ('tunnel','sinai_wait','sinai_store')").run(new Date().toISOString());
   }
+  // الفواتير: بالجنيه أو الدولار، وممكن تتحمل على جرار أو أكتر بالأطنان
+  if (!db.prepare('PRAGMA table_info(shipments)').all().some((c) => c.name === 'currency')) db.exec("ALTER TABLE shipments ADD COLUMN currency TEXT NOT NULL DEFAULT 'USD'");
+  db.exec(`CREATE TABLE IF NOT EXISTS truck_loads (
+    id INTEGER PRIMARY KEY,
+    truck_id INTEGER NOT NULL REFERENCES truck_movements(id),
+    entry_id INTEGER REFERENCES entries(id),
+    shipment_id INTEGER REFERENCES shipments(id),
+    tons REAL NOT NULL CHECK (tons > 0),
+    CHECK ((entry_id IS NULL) <> (shipment_id IS NULL))
+  )`);
   if (!db.prepare('SELECT 1 FROM users').get()) {
     const password = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('base64url');
     db.prepare("INSERT INTO users (username,name,role,pass) VALUES ('admin','المدير','admin',?)").run(hashPassword(password));

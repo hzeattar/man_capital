@@ -34,7 +34,7 @@ const can = (s, level = 'view') => me.role === 'admin' || (me.role === 'staff' &
 const money = (c, cur) => (c / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + (cur ? (cur === 'USD' ? ' $' : ' ج.م') : '');
 const today = () => new Date().toLocaleDateString('en-CA');
 const KINDS = { goods: 'فاتورة بضاعة (عليه)', freight: 'نولون / بياتة (عليه)', expense: 'مصروف / إيجار', receipt: 'تحصيل وارد (له)', paid: 'سداد لمورد (شركة) (عليه)', purchase: 'مشتريات من مورد (شركة) (له)',
-  shipment_sale: 'جرار مبيعات', shipment_purchase: 'جرار استيراد' };
+  shipment_sale: 'فاتورة عميل بالدولار', shipment_purchase: 'فاتورة استيراد' };
 const TYPES = { client: 'عميل (مستورد)', trader: 'عميل (مستورد)', supplier: 'مورد (شركة)' };
 const PARTY_TYPE_OPTIONS = [['client', 'عميل (مستورد)'], ['supplier', 'مورد (شركة)']];
 const partyTypeOptions = (current) => [...PARTY_TYPE_OPTIONS, ...(current === 'trader' ? [['trader', 'عميل (مستورد)']] : [])];
@@ -93,9 +93,10 @@ function downloadCsv(name, header, rows, sums) {
 async function accountData() {
   const sections = { freight: 'freight', goods: 'goods', expense: 'expenses', receipt: 'money' };
   const data = { allowed: (key) => can(sections[key]), entries: await api('/entries') };
-  if (can('usd')) data.shipments = await api('/shipments');
+  data.usd = can('usd');
+  if (can('usd') || can('goods')) data.shipments = await api('/shipments');
   for (const key of ['custody', 'memos', 'stock']) if (can(key)) data[key] = await api('/' + key);
-  const names = new Set(data.entries.filter((e) => e.currency !== 'USD' && !e.voided && e.party && !['paid', 'purchase'].includes(e.kind)).map((e) => e.party));
+  const names = new Set([...data.entries, ...(data.shipments || []).filter((s) => s.currency === 'EGP').map(asEntry)].filter((e) => e.currency !== 'USD' && !e.voided && e.party && !['paid', 'purchase'].includes(e.kind)).map((e) => e.party));
   if (names.size === 1) data.party = [...names][0];
   return data;
 }
@@ -132,7 +133,7 @@ const exportAll = () => exporting(async () => {
 
 function field(f, value) {
   let input;
-  if (f.options) input = h('select', { name: f.n }, f.options.map(([v, t]) => h('option', { value: v, selected: String(v) === String(value ?? '') }, t)));
+  if (f.options) input = h('select', { name: f.n, required: f.req }, f.options.map(([v, t]) => h('option', { value: v, selected: String(v) === String(value ?? '') }, t)));
   else input = h('input', { name: f.n, type: f.type || 'text', step: f.type === 'number' ? 'any' : null, value: value ?? (f.type === 'date' ? today() : ''), required: f.req, list: f.list, autocomplete: f.type === 'password' ? 'new-password' : 'off' });
   return h('div', { class: 'field' }, h('label', null, f.t, input));
 }
@@ -170,7 +171,8 @@ async function entryForm(page, e) {
   if (e?.id && e.internal === undefined) {
     try { e = (await api('/entries')).find((x) => x.id === e.id) || e; } catch (x) { return toast(x.message); }
   }
-  form(e?.id ? 'تعديل سطر' : 'سطر جديد', [
+  const picker = page.section === 'goods' ? await truckPicker(e?.trucks) : null;
+  const fields = [
     { n: 'date', t: 'التاريخ', type: 'date' },
     { n: 'ref', t: 'رقم البند (م) - اختياري' },
     { n: 'kind', t: 'النوع', options: page.kinds.map((k) => [k, KINDS[k]]) },
@@ -180,12 +182,18 @@ async function entryForm(page, e) {
     { n: 'method', t: 'نوع الوارد / طريقة الدفع', list: 'methods' },
     { n: 'notes', t: 'ملاحظات (العميل يشوفها)' },
     { n: 'internal', t: 'ملاحظة داخلية (العميل ميشوفهاش)' },
-  ], e ? { ...e, amount: e.amount === undefined ? '' : e.amount / 100 } : {}, (b) => api('/entries' + (e?.id ? '/' + e.id : ''), e?.id ? 'PUT' : 'POST', { ...b, currency: page.cur }));
-  document.querySelector('dialog form').append(h('datalist', { id: 'methods' }, ['تحويل نقدي', 'تحويل بنكي', 'إنستاباي', 'تحصيل مبيعات', 'مبيعات مرتجع', 'تغيير عملة', 'شيك'].map((m) => h('option', { value: m }))));
+  ];
+  const values = e ? { ...e, amount: e.amount === undefined ? '' : e.amount / 100 } : {};
+  const save = (b) => api('/entries' + (e?.id ? '/' + e.id : ''), e?.id ? 'PUT' : 'POST', { ...b, currency: page.cur });
+  modal(e?.id ? 'تعديل سطر' : 'سطر جديد', [h('div', { class: 'grid2' }, fields.map((f) => field(f, values[f.n]))), picker?.node],
+    (b) => save(picker ? { ...b, trucks: picker.value() } : b));
+  [...document.querySelectorAll('dialog form')].at(-1).append(h('datalist', { id: 'methods' }, ['تحويل نقدي', 'تحويل بنكي', 'إنستاباي', 'تحصيل مبيعات', 'مبيعات مرتجع', 'تغيير عملة', 'شيك'].map((m) => h('option', { value: m }))));
 }
+
 async function entriesPage(key) {
   const page = ENTRY_PAGES[key];
   const all = (await api('/entries')).filter((e) => e.currency === page.cur && page.kinds.includes(e.kind));
+  if (key === 'goods') all.push(...(await api('/shipments')).filter((s) => s.currency === 'EGP' && !s.voided).map(asEntry));
   const edit = can(page.section, 'edit');
   const search = h('input', { placeholder: 'بحث بالبيان أو الطرف أو الملاحظات', 'aria-label': 'بحث' });
   const from = h('input', { type: 'date', 'aria-label': 'من تاريخ' });
@@ -197,11 +205,11 @@ async function entriesPage(key) {
   let shownSorted = all;
   let runningMap = new Map();
   const body = (e) => [e.description, e.notes && h('div', { class: 'sub' }, e.notes),
-    e.internal && h('div', { class: 'sub' }, 'داخلي: ' + e.internal), e.voided && h('div', { class: 'sub' }, 'ملغاة: ' + e.voided)];
+    e.internal && h('div', { class: 'sub' }, 'داخلي: ' + e.internal), e.trucks?.length ? h('div', { class: 'sub truck-tag' }, truckText(e)) : null, e.voided && h('div', { class: 'sub' }, 'ملغاة: ' + e.voided)];
   const amountCol = (t) => ({ t, num: true, v: (e) => money(e.amount, page.cur) });
   const actionCol = { t: '', act: true, v: (e) => (e.voided || !edit) ? null : h('div', { class: 'actions' },
-    h('button', { class: 'small ghost', onclick: () => entryForm(page, e) }, 'تعديل'),
-    h('button', { class: 'small danger', onclick: () => voidModal('/entries/' + e.id) }, 'حذف')) };
+    h('button', { class: 'small ghost', onclick: () => (e.invoice ? invoiceForm(e.raw) : entryForm(page, e)) }, 'تعديل'),
+    h('button', { class: 'small danger', onclick: () => voidModal((e.invoice ? '/shipments/' : '/entries/') + e.id) }, 'حذف')) };
   const columns = () => {
     const m = { t: 'م', num: true, v: (e, i) => e.ref || i + 1 };
     const d = { t: 'التاريخ', num: true, v: (e) => e.date || '—' };
@@ -229,7 +237,7 @@ async function entriesPage(key) {
   };
   const draw = () => {
     const s = search.value.trim();
-    shown = all.filter((e) => (!s || `${e.description} ${e.party || ''} ${e.notes} ${KINDS[e.kind]}`.includes(s))
+    shown = all.filter((e) => (!s || `${e.description} ${truckText(e)} ${e.party || ''} ${e.notes} ${KINDS[e.kind]}`.includes(s))
       && (!who.value || e.party === who.value) && (!from.value || e.date >= from.value) && (!to.value || e.date <= to.value));
     shownSorted = [...shown].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
     let running = 0;
@@ -238,12 +246,12 @@ async function entriesPage(key) {
     const totals = page.kinds.map((k) => [k, shown.filter((e) => e.kind === k && !e.voided).reduce((t, e) => t + e.amount, 0)]);
     box.replaceChildren(
       h('div', { class: 'cards' }, totals.map(([k, t]) => h('div', { class: 'card key' }, h('span', null, 'إجمالي: ' + KINDS[k]), h('b', null, money(t, page.cur))))),
-      table(columns(), shownSorted, { rowClass: (e) => (e.voided ? 'void' : null), emptyText: 'لا توجد حركات في هذا الكشف' }));
+      table(columns(), shownSorted, { latest: key === 'goods' ? 'last' : undefined, rowClass: (e) => (e.voided ? 'void' : null), emptyText: 'لا توجد حركات في هذا الكشف' }));
   };
   [search, who, from, to].forEach((i) => i.addEventListener('input', draw));
   draw();
   return [
-    head(page.sheet, edit && h('button', { onclick: () => entryForm(page) }, '+ إضافة'),
+    head(page.sheet, edit && h('button', { onclick: () => (key === 'goods' ? invoiceForm(null, { currency: 'EGP' }) : entryForm(page)) }, key === 'goods' ? '+ فاتورة جديدة' : '+ إضافة'),
       h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
     h('div', { class: 'filters' }, search, partyNames.length > 1 && who, from, to), box,
   ];
@@ -357,14 +365,15 @@ async function statementPage(id) {
   let data;
   const egp = (c) => money(c, 'EGP'), usd = (c) => money(c, 'USD');
   const sum = (rows) => rows.reduce((t, r) => t + r.amount, 0);
-  const lineText = (l) => `${l.item}${l.pallets ? ' (' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}$`;
-  const text = (r) => [r.description, r.notes && h('div', { class: 'sub' }, r.notes)];
+  const text = (r) => [r.description, r.lines && r.kind !== 'shipment_sale' && r.kind !== 'shipment_purchase' ? h('div', { class: 'sub' }, invoiceLines(r)) : null,
+    r.notes && h('div', { class: 'sub' }, r.notes), r.trucks?.length ? h('div', { class: 'sub truck-tag' }, truckText(r)) : null];
+  const asInvoice = (r) => ({ ...r, name: r.description, total: r.amount });
   // كشف العميل بنفس تقسيمة ملف الحساب (للفترة المختارة)
   const sheets = () => {
     const rows = [...data.EGP.rows, ...data.USD.rows.map((r) => ({ ...r, currency: 'USD' }))];
-    const ships = data.USD.rows.filter((r) => r.kind.startsWith('shipment_')).map((r) => ({ id: r.id, date: r.date, name: r.description, direction: r.kind.slice(9), lines: r.lines }));
+    const ships = data.USD.rows.filter((r) => r.kind.startsWith('shipment_')).map((r) => ({ id: r.id, date: r.date, name: r.description, direction: r.kind.slice(9), lines: r.lines, trucks: r.trucks }));
     return accountSheets({
-      party: data.party.name, entries: rows.filter((r) => !r.kind.startsWith('shipment_')),
+      party: data.party.name, entries: rows.filter((r) => !r.kind.startsWith('shipment_')).map((r) => (r.invoice ? { ...r, description: invoiceTitle(r.description, r) } : r)),
       shipments: data.USD.rows.length ? ships : undefined, openingEgp: data.EGP.opening, openingUsd: data.USD.opening,
     });
   };
@@ -393,12 +402,13 @@ async function statementPage(id) {
       const page = pageKey && ENTRY_PAGES[pageKey];
       const edit = !mine && page && can(editLevel, 'edit');
       const actions = { t: '', act: true, v: (r) => h('div', { class: 'actions' },
-        h('button', { class: 'small ghost', onclick: () => entryForm(page, r) }, 'تعديل'),
-        h('button', { class: 'small danger', onclick: () => voidModal('/entries/' + r.id) }, 'حذف')) };
+        h('button', { class: 'small ghost', onclick: () => (r.invoice ? invoiceForm(asInvoice(r)) : entryForm(page, r)) }, 'تعديل'),
+        h('button', { class: 'small danger', onclick: () => voidModal((r.invoice ? '/shipments/' : '/entries/') + r.id) }, 'حذف')) };
       const columns = edit ? [...cols, actions] : cols;
       const foot = columns.map((c, i) => (c.total ? c.total(rows) : i === 1 ? totalLabel : ''));
       return [
-        edit && h('div', { class: 'actions tab-add' }, h('button', { onclick: () => entryForm(page, { kind, party_id: data.party.id, date: today() }) }, '+ إضافة سطر')),
+        edit && h('div', { class: 'actions tab-add' }, h('button', { onclick: () => (pageKey === 'goods' ? invoiceForm(null, { currency: 'EGP', party_id: data.party.id, direction: kind === 'purchase' ? 'purchase' : 'sale' })
+          : entryForm(page, { kind, party_id: data.party.id, date: today() })) }, pageKey === 'goods' ? '+ فاتورة جديدة' : '+ إضافة سطر')),
         table(columns, rows, { foot, emptyText: 'لا توجد سطور', latest: 'last' }),
       ];
     };
@@ -427,16 +437,16 @@ async function statementPage(id) {
       { label: 'إجمالي المطلوب (الرصيد المتبقي)', value: balance(E.balance, 'EGP', mine), key: true },
       hasUsd ? { section: 'ثانياً: الموقف المالي بالدولار الأمريكي (منفصل)' } : null,
       U.opening ? { label: 'رصيد أول المدة بالدولار', value: balance(U.opening, 'USD', mine) } : null,
-      hasUsd ? { label: `إجمالي حساب الجرارات بالدولار (${sales.length + imports.length} جرار)`, value: usd(u.shipment_sale + u.shipment_purchase) } : null,
+      hasUsd ? { label: `إجمالي فواتير الدولار (${sales.length + imports.length} فاتورة)`, value: usd(u.shipment_sale + u.shipment_purchase) } : null,
       hasUsd ? { label: 'إجمالي ما تم سداده فعلياً (بالدولار)', value: usd(u.receipt + u.paid) } : null,
       hasUsd ? { label: 'الرصيد المتبقي من حساب الدولار', value: balance(U.balance, 'USD', mine), key: true } : null,
     ].filter(Boolean);
 
     const shipmentTable = (ships, title) => {
       const lines = ships.flatMap((s) => [...s.lines.map((l) => ({ ...l, name: s.description })),
-        { subtotal: true, name: 'إجمالي ' + s.description, qty: s.lines.reduce((a, l) => a + l.qty, 0), total: s.amount }]);
+        { subtotal: true, name: 'إجمالي ' + s.description + (truckText(s) ? ' — ' + truckText(s) : ''), qty: s.lines.reduce((a, l) => a + l.qty, 0), total: s.amount }]);
       return [h('h3', null, title), table([
-        { t: 'الجرار / البيان', v: (l) => l.name }, { t: 'الصنف', v: (l) => l.item || '' }, { t: 'البالتات × الشرنك', v: (l) => l.pallets || '' },
+        { t: 'الفاتورة / البيان', v: (l) => l.name }, { t: 'الصنف', v: (l) => l.item || '' }, { t: 'البالتات × الشرنك', v: (l) => l.pallets || '' },
         { t: 'إجمالي الشرنك', num: true, v: (l) => l.qty }, { t: 'سعر الشرنك ($)', num: true, v: (l) => (l.subtotal ? '' : l.price) },
         { t: 'الإجمالي ($)', num: true, v: (l) => usd(l.total) },
       ], lines, { rowClass: (l) => (l.subtotal ? 'subtotal' : null),
@@ -448,7 +458,8 @@ async function statementPage(id) {
       ['freight', 'النولون والبياتات', () => sheetTab({ rows: freight, kind: 'freight', pageKey: 'freight', editLevel: 'freight', totalLabel: 'الإجمالي النهائي للنولون والبياتات', cols: [
         serial, { t: 'البيان / تفاصيل جرار الشحنة', v: text }, amount('المبلغ (جنيه)'), { t: 'الإجمالي التراكمي', num: true, v: (r) => money(cumulative.get(r.id)), total: () => egp(running) }, dateCol] })],
       ['goods', 'فواتير البضائع', () => sheetTab({ rows: goods, kind: 'goods', pageKey: 'goods', editLevel: 'goods', totalLabel: 'الإجمالي العام لفواتير البضائع', cols: [
-        serial, { t: 'نوع البضاعة والتفاصيل الكاملة', v: (r) => r.description }, amount('المجموع (جنيه)'), { t: 'ملاحظات وتفاصيل التغليف والنقل', v: (r) => r.notes }, dateCol] })],
+        serial, { t: 'نوع البضاعة والتفاصيل الكاملة', v: (r) => [r.description, r.lines ? h('div', { class: 'sub' }, invoiceLines(r)) : null, r.trucks?.length ? h('div', { class: 'sub truck-tag' }, truckText(r)) : null] },
+        amount('المجموع (جنيه)'), { t: 'ملاحظات وتفاصيل التغليف والنقل', v: (r) => r.notes }, dateCol] })],
       ['expense', 'المصروفات النثرية', () => sheetTab({ rows: expense, kind: 'expense', pageKey: 'expenses', editLevel: 'expenses', totalLabel: 'الإجمالي العام للمصروفات', cols: [
         serial, { t: 'البيان / تفصيل المصروف', v: text }, amount('المبلغ (جنيه)'), dateCol] })],
       ['money', 'المبيعات والتحويلات', () => sheetTab({ rows: income, kind: 'receipt', pageKey: 'money', editLevel: 'money', totalLabel: 'الإجمالي الكلي', cols: [
@@ -456,7 +467,7 @@ async function statementPage(id) {
       purchase.length ? ['purchase', 'المشتريات', () => sheetTab({ rows: purchase, kind: 'purchase', pageKey: 'goods', editLevel: 'goods', totalLabel: 'إجمالي المشتريات', cols: [
         serial, { t: 'البيان', v: text }, amount('المبلغ (جنيه)'), dateCol] })] : null,
       hasUsd ? ['usd', 'الدولار والاستيراد', () => [
-        sales.length ? shipmentTable(sales, 'جرارات المبيعات') : null, imports.length ? shipmentTable(imports, 'جرارات الاستيراد') : null,
+        sales.length ? shipmentTable(sales, 'فواتير العملاء بالدولار') : null, imports.length ? shipmentTable(imports, 'فواتير الاستيراد') : null,
         h('h3', null, 'تسوية السداد'),
         sheetTab({ rows: usdPay, cur: 'USD', kind: 'receipt', pageKey: 'usdpay', editLevel: 'usd', totalLabel: 'إجمالي المسدد', cols: [
           serial, { t: 'البيان', v: text }, amount('المبلغ ($)', 'USD'), dateCol] })]] : null,
@@ -476,40 +487,80 @@ async function statementPage(id) {
   ];
 }
 
-// ---------- جرارات الدولار ----------
-function shipmentForm(s) {
-  const lines = h('div');
-  const total = h('b');
+// ---------- الفواتير ----------
+// اختيار الجرارات اللي الفاتورة متحملة عليها. من غير جرار = بضاعة بس
+async function truckPicker(current) {
+  if (!can('trucks')) return null;
+  const movements = (await api('/trucks')).movements.filter((m) => !m.voided);
+  const options = [['', '— اختار الجرار —'], ...movements.map((m, i) => [m.id, `${i + 1}. ${m.cargo_type}${m.coordination ? ' - ' + m.coordination : ''}`]),
+    ...(can('trucks', 'edit') ? [['new', '+ جرار جديد (لسه متسجلش)']] : [])];
+  const list = h('div'), total = h('b');
+  const calc = () => {
+    const t = [...list.querySelectorAll('input[data-k=tons]')].reduce((a, i) => a + (Number(i.value) || 0), 0);
+    total.textContent = list.children.length ? `إجمالي الأطنان: ${Math.round(t * 1000) / 1000}` : 'الفاتورة دي بضاعة بس من غير جرار';
+  };
+  const add = (l = {}) => {
+    const cargo = h('input', { placeholder: 'حمولة الجرار الجديد', 'aria-label': 'حمولة الجرار الجديد', 'data-k': 'cargo', hidden: true });
+    const truck = h('select', { 'aria-label': 'الجرار', 'data-k': 'truck', required: true, onchange: () => { const n = truck.value === 'new'; cargo.hidden = !n; cargo.required = n; } },
+      options.map(([v, t]) => h('option', { value: v, selected: String(v) === String(l.truck_id ?? '') }, t)));
+    const row = h('div', { class: 'truck-line' }, truck, cargo,
+      h('input', { type: 'number', step: 'any', min: '0.001', placeholder: 'الأطنان', 'aria-label': 'الأطنان', 'data-k': 'tons', required: true, value: l.tons ?? '', oninput: calc }),
+      h('button', { type: 'button', class: 'danger small', 'aria-label': 'شيل الجرار', onclick: () => { row.remove(); calc(); } }, '×'));
+    list.append(row);
+    calc();
+  };
+  (current || []).forEach(add);
+  calc();
+  return {
+    node: h('div', { class: 'truck-box' }, h('h3', null, 'الجرار والأطنان'), h('p', { class: 'sub' }, 'لو بعتله جرار اختاره واكتب الأطنان. لو بضاعة بس سيبه فاضي.'), list,
+      h('button', { type: 'button', class: 'ghost small', onclick: () => add() }, '+ جرار'), h('p', null, total)),
+    value: () => [...list.children].map((r) => {
+      const get = (k) => r.querySelector(`[data-k=${k}]`).value;
+      return get('truck') === 'new' ? { new_truck: get('cargo'), tons: get('tons') } : { truck_id: Number(get('truck')), tons: get('tons') };
+    }),
+  };
+}
+async function invoiceForm(s, preset = {}) {
+  const currencies = [['EGP', 'جنيه مصري', 'goods'], ['USD', 'دولار', 'usd']].filter(([, , section]) => can(section, 'edit'));
+  if (!currencies.length) return toast('ليس لديك صلاحية');
+  const v = { date: today(), direction: 'sale', currency: currencies[0][0], ...preset, ...s };
+  const picker = await truckPicker(v.trucks);
+  const lines = h('div'), total = h('b'), currency = () => dlgFields.querySelector('[name=currency]').value;
   const calc = () => {
     total.textContent = money([...lines.children].reduce((t, row) => {
       const [, , q, p] = row.querySelectorAll('input');
       return t + Math.round((Number(q.value) || 0) * (Number(p.value) || 0) * 100);
-    }, 0), 'USD');
+    }, 0), currency());
   };
+  const fields = [
+    { n: 'party_id', t: 'العميل (مستورد) / المورد (شركة)', req: true, options: partyOptions(v.party_id, '— اختار —') }, { n: 'date', t: 'التاريخ', type: 'date', req: true },
+    { n: 'direction', t: 'نوع الفاتورة', options: [['sale', 'فاتورة عميل (مستحق لنا)'], ['purchase', 'فاتورة مورد (مستحق علينا)']] },
+    { n: 'currency', t: 'العملة', options: currencies.map(([c, t]) => [c, t]) },
+    { n: 'name', t: 'عنوان الفاتورة (اختياري)' }, { n: 'notes', t: 'ملاحظات' },
+  ];
+  const dlgFields = h('div', { class: 'grid2', onchange: () => calc() }, fields.map((f) => field(f, v[f.n])));
   const addLine = (l = {}) => {
     const input = (k, ph, type) => h('input', { placeholder: ph, 'aria-label': ph, 'data-k': k, type: type || 'text', step: type ? 'any' : null, value: l[k] ?? '', required: k !== 'pallets', oninput: calc });
-    const row = h('div', { class: 'line' }, input('item', 'الصنف'), input('pallets', 'بالتات × شرنك'), input('qty', 'إجمالي الشرنك', 'number'), input('price', 'سعر الشرنك $', 'number'),
+    const row = h('div', { class: 'line' }, input('item', 'الصنف'), input('pallets', 'التعبئة (بالتات × عدد)'), input('qty', 'الكمية', 'number'), input('price', 'سعر الوحدة', 'number'),
       h('button', { type: 'button', class: 'danger small', 'aria-label': 'حذف الصنف', onclick: () => { row.remove(); calc(); } }, '×'));
     lines.append(row);
     calc();
   };
-  (s?.lines || [{}]).forEach(addLine);
-  const fields = [
-    { n: 'date', t: 'التاريخ', type: 'date', req: true }, { n: 'name', t: 'اسم الجرار (مثلاً: أول جرار)', req: true },
-    { n: 'direction', t: 'النوع', options: [['sale', 'مبيعات (مستحق لنا)'], ['purchase', 'استيراد (مستحق علينا)']] },
-    { n: 'party_id', t: 'العميل (مستورد) / المورد (شركة)', options: partyOptions(s?.party_id) }, { n: 'notes', t: 'ملاحظات' },
-  ];
-  modal(s ? 'تعديل جرار' : 'جرار جديد', [
-    h('div', { class: 'grid2' }, fields.map((f) => field(f, s?.[f.n]))), h('h3', null, 'الأصناف'), lines,
-    h('button', { type: 'button', class: 'ghost small', onclick: () => addLine() }, '+ صنف'), h('p', null, 'الإجمالي: ', total),
-  ], (b) => api('/shipments' + (s ? '/' + s.id : ''), s ? 'PUT' : 'POST', {
-    ...b, lines: [...lines.children].map((r) => Object.fromEntries([...r.querySelectorAll('input')].map((i) => [i.dataset.k, i.value]))),
-  }));
+  (v.lines || [{}]).forEach(addLine);
+  modal(s ? 'تعديل فاتورة' : 'فاتورة جديدة', [
+    dlgFields, h('h3', null, 'الأصناف'), lines,
+    h('button', { type: 'button', class: 'ghost small', onclick: () => addLine() }, '+ صنف'), h('p', null, 'إجمالي الفاتورة: ', total), picker?.node,
+  ], (b) => {
+    const items = [...lines.children].map((r) => Object.fromEntries([...r.querySelectorAll('input')].map((i) => [i.dataset.k, i.value])));
+    return api('/shipments' + (s ? '/' + s.id : ''), s ? 'PUT' : 'POST', { ...b, name: b.name.trim() || items.map((l) => l.item).join(' + ').slice(0, 200), lines: items,
+      ...(picker ? { trucks: picker.value() } : {}) });
+  });
 }
 async function shipmentsPage() {
   const [rows, entries] = await Promise.all([api('/shipments'), api('/entries')]);
   const edit = can('usd', 'edit');
-  const live = rows.filter((s) => !s.voided);
+  const dollars = rows.filter((s) => s.currency !== 'EGP');
+  const live = dollars.filter((s) => !s.voided);
   const sales = live.filter((s) => s.direction === 'sale').reduce((t, s) => t + s.total, 0);
   const imports = live.filter((s) => s.direction === 'purchase').reduce((t, s) => t + s.total, 0);
   const usdEntries = entries.filter((e) => e.currency === 'USD' && !e.voided);
@@ -517,21 +568,21 @@ async function shipmentsPage() {
   const paid = usdEntries.filter((e) => e.kind === 'paid').reduce((t, e) => t + e.amount, 0);
   const exportCsv = () => exportSection('الدولار والاستيراد');
   return [
-    head('الدولار والاستيراد', edit && h('button', { onclick: () => shipmentForm() }, '+ جرار جديد'),
+    head('فواتير الدولار', edit && h('button', { onclick: () => invoiceForm(null, { currency: 'USD' }) }, '+ فاتورة جديدة'),
       h('button', { class: 'ghost', onclick: exportCsv }, 'تصدير إكسيل')),
     h('div', { class: 'cards' },
-      card('إجمالي حساب الشحنات / المعلبات بالدولار', money(sales, 'USD')),
+      card('إجمالي فواتير العملاء بالدولار', money(sales, 'USD')),
       card('إجمالي ما تم سداده فعلياً (بالدولار)', money(received, 'USD')),
       card('الرصيد المتبقي من حساب الدولار', money(sales - received, 'USD'), true),
-      (imports || paid) ? [card('جرارات الاستيراد', money(imports, 'USD')), card('المسدد من الاستيراد', money(paid, 'USD')), card('المتبقي علينا', money(imports - paid, 'USD'), true)] : null),
+      (imports || paid) ? [card('فواتير الاستيراد', money(imports, 'USD')), card('المسدد من الاستيراد', money(paid, 'USD')), card('المتبقي علينا', money(imports - paid, 'USD'), true)] : null),
     table([
       { t: 'التاريخ', num: true, v: (s) => s.date },
-      { t: 'الجرار', v: (s) => [h('b', null, s.name), s.lines.map((l) => h('div', { class: 'sub' }, `${l.item} ${l.pallets ? '(' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}$`)), s.voided && h('div', { class: 'sub' }, 'ملغى: ' + s.voided)] },
+      { t: 'الفاتورة', v: (s) => [h('b', null, s.name), s.lines.map((l) => h('div', { class: 'sub' }, `${l.item} ${l.pallets ? '(' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}$`)), s.trucks?.length ? h('div', { class: 'sub truck-tag' }, truckText(s)) : null, s.voided && h('div', { class: 'sub' }, 'ملغى: ' + s.voided)] },
       { t: 'النوع', v: (s) => KINDS['shipment_' + s.direction] }, { t: 'الطرف', v: (s) => s.party || '—' },
-      { t: 'إجمالي الشرنك', num: true, v: (s) => s.lines.reduce((t, l) => t + l.qty, 0) }, { t: 'الإجمالي', num: true, v: (s) => money(s.total, 'USD') },
+      { t: 'الكمية', num: true, v: (s) => s.lines.reduce((t, l) => t + l.qty, 0) }, { t: 'الإجمالي', num: true, v: (s) => money(s.total, 'USD') },
       ...(edit ? [{ t: '', act: true, v: (s) => s.voided ? null : h('div', { class: 'actions' },
-        h('button', { class: 'small ghost', onclick: () => shipmentForm(s) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal('/shipments/' + s.id) }, 'حذف')) }] : []),
-    ], rows, { rowClass: (s) => (s.voided ? 'void' : null) }),
+        h('button', { class: 'small ghost', onclick: () => invoiceForm(s) }, 'تعديل'), h('button', { class: 'small danger', onclick: () => voidModal('/shipments/' + s.id) }, 'حذف')) }] : []),
+    ], dollars, { rowClass: (s) => (s.voided ? 'void' : null), emptyText: 'لا توجد فواتير بالدولار' }),
   ];
 }
 
@@ -596,6 +647,38 @@ function warehousePendingForm(w) {
     { n: 'notes', t: 'ملاحظات' },
   ], w ? { ...w } : {}, (b) => api('/trucks/warehouse' + (w ? '/' + w.id : ''), w ? 'PUT' : 'POST', b));
 }
+const tonsOf = (m) => Math.round(m.loads.reduce((a, l) => a + l.tons, 0) * 1000) / 1000;
+// فواتير الجرار: عرض، وفك ربط، وربط فاتورة موجودة أو جديدة
+async function loadsModal(m) {
+  const [invoices, entries] = await Promise.all([can('goods') || can('usd') ? api('/shipments') : [], api('/entries')]);
+  const linked = new Set(m.loads.map((l) => l.kind + l.invoice_id));
+  const can_ = (currency) => can(currency === 'USD' ? 'usd' : 'goods', 'edit');
+  const edit = can('trucks', 'edit');
+  const choices = [
+    ...invoices.filter((s) => !s.voided && can_(s.currency)).map((s) => ['shipment:' + s.id, `${s.party || '—'} | ${s.name} (${money(s.total, s.currency)})`]),
+    ...entries.filter((e) => ['goods', 'purchase'].includes(e.kind) && e.currency === 'EGP' && !e.voided && can_('EGP'))
+      .map((e) => ['entry:' + e.id, `${e.party || '—'} | ${e.description.slice(0, 70)} (${money(e.amount, 'EGP')})`]),
+  ].filter(([v]) => !linked.has(v.replace(':', '')));
+  let close = () => {};
+  const rows = m.loads.map((l) => h('div', { class: 'load-row' },
+    h('div', null, h('b', null, l.party || '—'), h('div', { class: 'sub' }, l.name || 'فاتورة'), h('div', { class: 'sub' }, l.tons + ' طن')),
+    edit && l.id && can_(l.currency) ? h('button', { type: 'button', class: 'small danger', onclick: async () => {
+      try { await api(`/truck-loads/${l.id}/remove`, 'POST'); close(); toast('اتفك الربط'); render(); } catch (e) { toast(e.message); }
+    } }, 'فك الربط') : null));
+  const addNew = edit && (can('goods', 'edit') || can('usd', 'edit'));
+  modal('فواتير الجرار: ' + m.cargo_type, [
+    rows.length ? rows : h('p', { class: 'sub' }, 'الجرار ده لسه مش مربوط بأي فاتورة.'),
+    addNew ? [h('h3', null, 'ربط فاتورة موجودة'),
+      field({ n: 'invoice', t: 'الفاتورة', options: [['', '— اختار —'], ...choices] }), field({ n: 'tons', t: 'الأطنان على الجرار ده', type: 'number' }),
+      h('button', { type: 'button', class: 'ghost', onclick: () => { close(); invoiceForm(null, { trucks: [{ truck_id: m.id }] }); } }, '+ فاتورة جديدة للجرار ده')] : null,
+  ].flat(), async (b) => {
+    if (!b.invoice) return;
+    const [kind, id] = b.invoice.split(':');
+    await api('/truck-loads', 'POST', { truck_id: m.id, kind, invoice_id: Number(id), tons: b.tons });
+  });
+  const dlg = [...document.querySelectorAll('dialog')].at(-1);
+  close = () => dlg.close();
+}
 async function trucksPage() {
   const data = await api('/trucks');
   const edit = can('trucks', 'edit');
@@ -612,6 +695,8 @@ async function trucksPage() {
     { label: 'تنسيق هندي', value: T.coordination.indian || 0, note: 'إجمالي جرارات تنسيق هندي' },
     { label: 'تنسيق عمي أمين', value: T.coordination.ameen || 0, note: 'إجمالي جرارات تنسيق عمي أمين' },
     { label: 'تنسيق غير محدد (يُحدد لاحقاً)', value: (T.coordination.unknown || 0) + (T.coordination.other || 0), note: 'جرارات في انتظار تحديد المنسق' },
+    { label: 'إجمالي الأطنان المحملة', value: Math.round(data.movements.filter((m) => !m.voided).reduce((a, m) => a + tonsOf(m), 0) * 1000) / 1000, note: 'من الفواتير المربوطة بالجرارات' },
+    { label: 'جرارات من غير فاتورة', value: data.movements.filter((m) => !m.voided && !m.loads.length).length, note: 'محتاجة ربط بفاتورة وتسجيل أطنانها' },
     { label: 'رصيد جرارات مخزن تحت الإنشاء', value: T.warehouse_pending || 0, note: 'جرارات رصيد مخزن تحت الإنشاء', key: true },
   ];
   return [
@@ -624,6 +709,9 @@ async function trucksPage() {
       { t: 'تاريخ وصول السيارة للتحميل (مخزن الشركة)', num: true, v: (m) => m.arrival_date || '—' },
       { t: 'اسم السائق', v: (m) => m.driver_name || '—' },
       { t: 'نوع الحمولة', v: (m) => m.cargo_type },
+      { t: 'الأطنان', num: true, v: (m) => tonsOf(m) || '—' },
+      ...(can('goods') || can('usd') ? [{ t: 'الفاتورة', v: (m) => h('button', { type: 'button', class: 'small ' + (m.loads.length ? 'ghost' : ''), onclick: () => loadsModal(m).catch((e) => toast(e.message)) },
+        m.loads.length ? m.loads.map((l) => l.party || l.name || 'فاتورة').join('، ') : 'ربط فاتورة') }] : []),
       { t: 'التنسيق', v: (m) => coord(m.coordination) },
       { t: 'انتظار نفق', v: (m) => flag(m.tunnel_wait) },
       { t: 'انتظار مخازن أبناء سيناء', v: (m) => flag(m.sinai_wait) },
@@ -748,7 +836,7 @@ const PAGES = [
   ['freight', 'النولون والبياتات', () => can('freight'), () => entriesPage('freight'), 'الكشوف بالجنيه'],
   ['expenses', 'المصروفات النثرية', () => can('expenses'), () => entriesPage('expenses'), 'الكشوف بالجنيه'],
   ['money', 'المبيعات والتحويلات', () => can('money'), () => entriesPage('money'), 'الكشوف بالجنيه'],
-  ['shipments', 'جرارات الدولار', () => can('usd'), shipmentsPage, 'الدولار والاستيراد'],
+  ['shipments', 'فواتير الدولار', () => can('usd'), shipmentsPage, 'الدولار والاستيراد'],
   ['usdpay', 'مدفوعات الدولار', () => can('usd'), () => entriesPage('usdpay'), 'الدولار والاستيراد'],
   ['custody', 'عهدة الاستيراد', () => can('custody'), () => simplePage('custody'), 'الدولار والاستيراد'],
   ['stock', 'جرد المخزن', () => can('stock'), () => simplePage('stock'), 'متابعة'],

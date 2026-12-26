@@ -245,7 +245,7 @@ async function workerPage(id) {
 }
 
 // ---------- سلة المحذوفات ----------
-const TRASH_NAMES = { entries: 'حركة حسابات', shipments: 'جرار دولار', truck_movements: 'حركة جرار', warehouse_pending: 'مخزن تحت الإنشاء', truck_expenses: 'مصروف جرار',
+const TRASH_NAMES = { entries: 'حركة حسابات', shipments: 'فاتورة', truck_movements: 'حركة جرار', warehouse_pending: 'مخزن تحت الإنشاء', truck_expenses: 'مصروف جرار',
   custody: 'عهدة الاستيراد', stock: 'مخزن', memos: 'خارج الحسبة', attendance: 'حضور عامل', worker_payments: 'قبض / سلفة عامل' };
 async function trashPage() {
   const rows = await api('/trash');

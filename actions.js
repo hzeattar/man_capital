@@ -8,7 +8,7 @@ const PARTY_TYPES = { client: 'عميل', trader: 'عميل', supplier: 'مور�
 const LABELS = {
   date: 'التاريخ', kind: 'النوع', currency: 'العملة', amount: 'المبلغ', party_id: 'العميل / المورد', description: 'البيان', notes: 'ملاحظات', internal: 'ملاحظة داخلية', method: 'طريقة الدفع', ref: 'رقم البند',
   name: 'الاسم', type: 'النوع', phone: 'التليفون', opening_egp: 'رصيد أول المدة جنيه', opening_usd: 'رصيد أول المدة دولار', active: 'نشط',
-  arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', truck_id: 'الجرار', note: 'بيان المصروف',
+  arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', truck_id: 'الجرار', trucks: 'الجرارات والأطنان', note: 'بيان المصروف',
   job: 'الوظيفة', category: 'نوع العمالة', pay: 'طريقة الحساب', work_days: 'أيام العمل', overtime_rate: 'أجر الساعة الإضافية', start_date: 'تاريخ البداية',
   worker_id: 'العامل', status: 'الحالة', check_in: 'الحضور', check_out: 'الانصراف', overtime: 'ساعات إضافية', trips: 'الطلعات',
   rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية', direction: 'الاتجاه', lines: 'الأصناف',
@@ -27,7 +27,7 @@ const NUMERIC = new Set(['qty', 'rate', 'truck_id', 'worker_id', 'work_days', 'o
 
 // كل نوع: الجدول، المسار، الحقول المسموحة، والقسم المطلوب له صلاحية تعديل
 const TYPES = {
-  entry: { title: 'حركة', table: 'entries', path: '/entries', fields: ['date', 'ref', 'kind', 'currency', 'amount', 'party_id', 'description', 'notes', 'internal', 'method'], section: (row, sectionOf) => sectionOf(row.kind, row.currency || 'EGP') },
+  entry: { title: 'حركة', table: 'entries', path: '/entries', fields: ['date', 'ref', 'kind', 'currency', 'amount', 'party_id', 'description', 'notes', 'internal', 'method', 'trucks'], section: (row, sectionOf) => sectionOf(row.kind, row.currency || 'EGP') },
   party: { title: 'عميل / مورد', table: 'parties', path: '/parties', fields: ['name', 'type', 'phone', 'notes', 'opening_egp', 'opening_usd', 'active'], section: () => 'parties', noVoid: true },
   truck: { title: 'جرار', table: 'truck_movements', path: '/trucks/movements', fields: ['arrival_date', 'driver_name', 'cargo_type', 'coordination', 'stage', 'notes'], section: () => 'trucks' },
   warehouse: { title: 'جرار بمخزن تحت الإنشاء', table: 'warehouse_pending', path: '/trucks/warehouse', fields: ['cargo_type', 'notes'], section: () => 'trucks' },
@@ -38,7 +38,7 @@ const TYPES = {
   worker: { title: 'عامل', table: 'workers', path: '/workers', fields: ['name', 'phone', 'job', 'category', 'pay', 'rate', 'work_days', 'overtime_rate', 'start_date', 'notes', 'active'], section: () => 'workers', noVoid: true, money: ['rate', 'overtime_rate'], labels: { rate: 'الأجر', name: 'الاسم' } },
   attendance: { title: 'حضور', table: 'attendance', path: '/attendance', fields: ['worker_id', 'date', 'status', 'check_in', 'check_out', 'overtime', 'trips', 'notes'], section: () => 'workers', noUpdate: true },
   worker_payment: { title: 'حساب عامل', table: 'worker_payments', path: '/worker-payments', fields: ['worker_id', 'date', 'kind', 'amount', 'notes'], section: () => 'workers', noUpdate: true },
-  shipment: { title: 'جرار دولار', table: 'shipments', path: '/shipments', fields: ['date', 'name', 'direction', 'party_id', 'notes', 'lines'], section: () => 'usd' },
+  shipment: { title: 'فاتورة', table: 'shipments', path: '/shipments', fields: ['date', 'name', 'direction', 'currency', 'party_id', 'notes', 'lines', 'trucks'], section: (row) => (row.currency === 'EGP' ? 'goods' : 'usd') },
 };
 
 const PROMPT = `
@@ -56,7 +56,8 @@ op: create أو update أو void (حذف، ومعاه "reason"). في update و 
 - custody: kind(transfer تحويل للعهدة، spend صرف، fee مصاريف تحويل)، amount، description، rate، date
 - stock: item، unit، kind(in وارد، out منصرف)، qty، notes، date
 - memo: kind(off_books أو third_party)، amount، description، date، currency
-- shipment (جرار بالدولار): name، direction(sale أو purchase)، party، date، notes، lines:[{item,pallets,qty,price}]
+- shipment (فاتورة بأصناف - ودي الطريقة لأي فاتورة جديدة لعميل): name عنوان الفاتورة، direction(sale فاتورة عميل، purchase فاتورة مورد)، currency(EGP أو USD)، party، date، notes، lines:[{item,pallets,qty,price}]
+- الفاتورة ممكن تكون بضاعة بس، أو على جرار: trucks:[{"truck_id": record الجرار, "tons": عدد الأطنان}] أو لجرار لسه متسجلش [{"new_truck":"حمولة الجرار","tons":52}]. لو على جرار لازم الأطنان، ولو ناقصة اسأل. trucks مسموحة كمان في entry لفاتورة قديمة (goods)
 لو معلومة أساسية ناقصة (المبلغ أو النوع أو أنهي سطر بالظبط) اسأل عنها ومتكتبش البلوك. متخمنش أرقام ولا تختار سطر لو فيه أكتر من احتمال.
 - worker: name، job، phone، category(fixed ثابت، seasonal موسمي، trip بالطلعة)، pay(daily يومي، weekly أسبوعي، monthly شهري، trip بالطلعة)، rate الأجر، work_days، overtime_rate، notes، active (مفيش void)
 - attendance: worker (اسم العامل)، date، status(present حاضر، half نص يوم، absent غايب، leave إجازة)، check_in و check_out بشكل HH:MM، overtime ساعات، trips عدد الطلعات. لو اليوم متسجل، create بيعدله
@@ -103,7 +104,9 @@ function build(c, user, ops) {
     if (key === 'type') return PARTY_TYPES[value] || value;
     if (key === 'direction') return value === 'sale' ? 'بيع' : 'استيراد';
     if (key === 'active') return value ? 'نعم' : 'لا';
-    if (key === 'lines') return value.map((l) => `${l.item} ${fmt(l.qty)} × ${fmt(l.price)}$`).join('، ');
+    if (key === 'lines') return value.map((l) => `${l.item} ${fmt(l.qty)} × ${fmt(l.price)}`).join('، ');
+    if (key === 'trucks') return [value].flat().map((l) => `${l?.new_truck && !l.truck_id ? 'جرار جديد: ' + l.new_truck : get('SELECT cargo_type FROM truck_movements WHERE id=?', Number(l?.truck_id) || 0)?.cargo_type || 'جرار غير موجود'} (${fmt(l?.tons || 0)} طن)`).join('، ') || 'من غير جرار';
+    if (key === 'currency') return value === 'USD' ? 'دولار' : 'جنيه';
     return MONEY.has(key) || TYPES[type].money?.includes(key) || key === 'qty' ? fmt(value) : String(value);
   };
   for (const op of ops.slice(0, 10)) {
@@ -124,13 +127,15 @@ function build(c, user, ops) {
       // المبالغ متخزنة بالقروش، والمسارات بتستقبلها بالجنيه
       const isMoney = (f) => MONEY.has(f) || !!t.money?.includes(f);
       const label = (f) => t.labels?.[f] || LABELS[f];
-      const current = before && Object.fromEntries(t.fields.filter((f) => f !== 'lines').map((f) => [f, isMoney(f) ? before[f] / 100 : before[f]]));
+      const current = before && Object.fromEntries(t.fields.filter((f) => !['lines', 'trucks'].includes(f)).map((f) => [f, isMoney(f) ? before[f] / 100 : before[f]]));
       if (before && type === 'shipment') current.lines = all('SELECT item,pallets,qty,price FROM shipment_lines WHERE shipment_id=?', before.id);
+      // الجرارات مبتتبعتش غير لو المستخدم طلب يغيرها
+      const linked = before && ['entry', 'shipment'].includes(type) ? all(`SELECT truck_id, tons FROM truck_loads WHERE ${type === 'entry' ? 'entry_id' : 'shipment_id'}=?`, before.id) : [];
       const name = before ? before.description || before.cargo_type || before.name || before.note || before.item || '' : '';
 
       if (op.op === 'void') {
         const reason = String(op.reason || 'طلب من المستخدم عن طريق المساعد').slice(0, 200);
-        const value = before.amount ? ` (${fmt(before.amount / 100)})` : before.total ? ` (${fmt(before.total / 100)} $)` : '';
+        const value = before.amount ? ` (${fmt(before.amount / 100)})` : before.total ? ` (${fmt(before.total / 100)}${before.currency === 'USD' ? ' $' : ' ج.م'})` : '';
         // تفاصيل تكفي إن المستخدم يتأكد إن ده السطر المقصود
         const about = ['worker_id', 'party_id', 'date', 'kind', 'notes'].filter((k) => t.fields.includes(k) && before[k])
           .map((k) => `${label(k)}: ${show(type, k, before[k])}`);
@@ -162,6 +167,7 @@ function build(c, user, ops) {
         if (t.fields.includes('date') && !body.date) body.date = today();
         if (type === 'entry') body.currency ||= 'EGP';
         if (type === 'memo') body.currency ||= 'EGP';
+        if (type === 'shipment') body.currency ||= 'EGP';
         if (type === 'party') body.type ||= 'client';
         if (type === 'worker') { body.category ||= 'fixed'; body.pay ||= 'daily'; }
         const missing = { entry: ['kind', 'amount', 'description'], party: ['name'], truck: ['cargo_type'], warehouse: ['cargo_type'], truck_expense: ['truck_id', 'kind', 'amount', 'note'],
@@ -175,7 +181,7 @@ function build(c, user, ops) {
       const lines = [];
       for (const key of Object.keys(given)) {
         if (before) {
-          const from = show(type, key, current[key]), to = show(type, key, body[key]);
+          const from = show(type, key, key === 'trucks' ? linked : current[key]), to = show(type, key, body[key]);
           if (from !== to) lines.push(`${label(key)}: ${from} ← ${to}`);
         }
       }

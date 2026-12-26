@@ -77,7 +77,9 @@ test('الحسابات والصلاحيات من أولها لآخرها', async
   await staff('POST', '/entries', entry('goods', 1, a), 403);
   await staff('POST', '/entries', entry('freight', 1, a));
   await staff('POST', '/entries', entry('receipt', 1, a), 403);
-  for (const url of ['/summary', '/parties', '/users', '/audit', '/backup', `/statement/${a}`, '/shipments', '/custody']) await staff('GET', url, null, 403);
+  for (const url of ['/summary', '/parties', '/users', '/audit', '/backup', `/statement/${a}`, '/custody']) await staff('GET', url, null, 403);
+  // صلاحية البضائع بتشوف فواتير الجنيه بس، مش فواتير الدولار
+  assert.ok((await staff('GET', '/shipments')).every((x) => x.currency === 'EGP'));
   // ميقدرش يحول نولون لتحصيل
   const fr = (await staff('GET', '/entries')).find((e) => e.kind === 'freight');
   await staff('PUT', `/entries/${fr.id}`, entry('receipt', 1, a), 403);

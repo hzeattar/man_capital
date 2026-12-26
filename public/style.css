@@ -130,6 +130,15 @@ dialog::backdrop{background:rgba(8,35,27,.5)}
 dialog h3:first-child{margin-top:0;margin-bottom:14px;font-size:17px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
 .line{display:grid;grid-template-columns:2fr 1.4fr 1fr 1fr auto;gap:6px;margin-bottom:6px}
+.truck-box{border-top:1px solid var(--rule);margin-top:12px;padding-top:4px}
+.truck-line{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.truck-line select,.truck-line input[data-k=cargo]{flex:1 1 180px;width:0}
+.truck-line input[data-k=tons]{flex:0 1 120px;width:auto}
+.truck-line [hidden]{display:none}
+.truck-line>*{min-width:0;max-width:100%}
+.truck-box,dialog .truck-line{min-width:0}
+.sub.truck-tag{color:var(--leaf);font-weight:600}
+.load-row{display:flex;justify-content:space-between;align-items:center;gap:10px;border-bottom:1px solid var(--rule);padding:8px 0}
 .err{color:var(--red);min-height:1.5em}
 #toast{position:fixed;bottom:18px;left:18px;background:var(--pine);color:#fff;padding:9px 18px;border-radius:8px;display:none;z-index:9}
 #toast.show{display:block}

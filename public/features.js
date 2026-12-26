@@ -92,11 +92,11 @@ setPage('trucks', (original) => async () => {
 });
 
 // ---------- سجل العمليات بلغة مفهومة ----------
-const TARGETS = { entries: 'حركة حساب', parties: 'طرف', users: 'حساب مستخدم', shipments: 'جرار دولار', truck_movements: 'حركة جرار', truck_expenses: 'مصروف جرار',
+const TARGETS = { entries: 'حركة حساب', parties: 'طرف', users: 'حساب مستخدم', shipments: 'فاتورة', truck_loads: 'ربط فاتورة بجرار', truck_movements: 'حركة جرار', truck_expenses: 'مصروف جرار',
   warehouse_pending: 'رصيد مخزن تحت الإنشاء', custody: 'بند عهدة استيراد', stock: 'حركة مخزن', memos: 'بند خارج الحسبة', workers: 'عامل', attendance: 'حضور عامل', worker_payments: 'قبض / سلفة عامل' };
 const FIELDS = { date: 'التاريخ', ref: 'رقم البند', kind: 'النوع', currency: 'العملة', amount: 'المبلغ', party_id: 'الطرف', description: 'البيان', notes: 'الملاحظات',
   internal: 'الملاحظة الداخلية', method: 'طريقة الدفع', name: 'الاسم', type: 'النوع', phone: 'التليفون', opening_egp: 'رصيد أول المدة (جنيه)', opening_usd: 'رصيد أول المدة (دولار)',
-  active: 'الحالة', username: 'اسم المستخدم', role: 'نوع الحساب', perms: 'الصلاحيات', password_reset: 'إعادة تعيين كلمة السر', direction: 'اتجاه الجرار', total: 'الإجمالي', lines: 'الأصناف',
+  active: 'الحالة', username: 'اسم المستخدم', role: 'نوع الحساب', perms: 'الصلاحيات', password_reset: 'إعادة تعيين كلمة السر', direction: 'نوع الفاتورة', trucks: 'الجرارات', tons: 'الأطنان', total: 'الإجمالي', lines: 'الأصناف',
   arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية',
   note: 'بيان المصروف', truck: 'الجرار', reason: 'سبب الحذف',
   job: 'الوظيفة', category: 'نوع العمالة', pay: 'طريقة الحساب', work_days: 'أيام العمل', overtime_rate: 'أجر الساعة الإضافية', start_date: 'تاريخ البداية',
@@ -112,7 +112,7 @@ function auditValue(key, v, row, table) {
   if (table === 'attendance' && key === 'rate') return money(v, 'EGP');
   if (key === 'overtime_rate') return money(v, 'EGP');
   if (['amount', 'total', 'opening_egp', 'opening_usd'].includes(key)) {
-    const usd = key === 'opening_usd' || row.currency === 'USD' || table === 'shipments';
+    const usd = key === 'opening_usd' || row.currency === 'USD' || (table === 'shipments' && !row.currency);
     return money(v, usd ? 'USD' : 'EGP');
   }
   if (key === 'party_id') return parties.find((p) => p.id === v)?.name || 'طرف رقم ' + v;
@@ -120,7 +120,8 @@ function auditValue(key, v, row, table) {
   if (key === 'type') return TYPES[v] || v;
   if (key === 'role') return ROLES[v] || v;
   if (key === 'stage') return TRUCK_STAGES.find((s) => s[0] === v)?.[1] || v;
-  if (key === 'direction') return v === 'sale' ? 'مبيعات' : 'استيراد';
+  if (key === 'direction') return v === 'sale' ? 'فاتورة عميل' : 'فاتورة مورد';
+  if (key === 'trucks') return v.map((l) => `${l.truck || 'جرار رقم ' + l.truck_id} (${l.tons} طن)`).join('، ') || 'من غير جرار';
   if (key === 'currency') return v === 'USD' ? 'دولار' : 'جنيه';
   if (key === 'active') return v ? 'مفعل' : 'موقوف';
   if (key === 'password_reset') return v ? 'أيوه' : 'لا';
@@ -129,7 +130,7 @@ function auditValue(key, v, row, table) {
     try { if (typeof v === 'string') p = JSON.parse(v); } catch { return v; }
     return Object.entries(p).map(([s, l]) => `${SECTION_NAMES[s] || s}: ${l === 'edit' ? 'تعديل' : 'مشاهدة'}`).join('، ') || 'بدون';
   }
-  if (key === 'lines') return v.map((l) => `${l.item}: ${l.qty} × ${l.price}$`).join('، ');
+  if (key === 'lines') return v.map((l) => `${l.item}: ${l.qty} × ${l.price}`).join('، ');
   return String(v);
 }
 function explain(a) {
@@ -250,8 +251,8 @@ setPage('summary', (original) => async () => {
 
 // ---------- حاسبة صافي الأرباح (للمدير) ----------
 const PROFIT_LINES = [
-  ['goods', 'فواتير البضائع', 'in'], ['freight', 'النولون والبياتات', 'in'], ['usd_sales', 'مبيعات الجرارات', 'in', 'USD'],
-  ['purchase', 'مشتريات من الموردين', 'out'], ['usd_imports', 'جرارات الاستيراد', 'out', 'USD'], ['expense', 'المصروفات النثرية والإيجارات', 'out'],
+  ['goods', 'فواتير البضائع', 'in'], ['freight', 'النولون والبياتات', 'in'], ['usd_sales', 'فواتير العملاء بالدولار', 'in', 'USD'],
+  ['purchase', 'مشتريات من الموردين', 'out'], ['usd_imports', 'فواتير الاستيراد', 'out', 'USD'], ['expense', 'المصروفات النثرية والإيجارات', 'out'],
   ['truck_expenses', 'مصروفات الجرارات (طريق وموازين)', 'out'], ['wages', 'أجور العمال', 'out'], ['transfer_fees', 'مصاريف تحويل العملة', 'out'],
 ];
 async function profitPage() {
