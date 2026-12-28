@@ -5,7 +5,7 @@ start = "node server.js"
 
 [services.green-fields.sqlite_paths]
 # النسخة المرفوعة وقت الاسترجاع، مؤقتة جنب القاعدة على نفس القرص
-"server.js:852:25@14ff0415eca813d82ce346c003dd9db89dc410199bffa376d623a529e0465a15" = "/data/hesabat.db.restore"
+"server.js:853:25@3a58d152a146fc04587c61cc22592b85fb12d3c7be156d4d16680653b33dc5dc" = "/data/hesabat.db.restore"
 "db.js:195:18@1fb1975474a168e5133ea155477747762ff4b43de61928a9b9f2ce0b0ce17d0c" = "/data/hesabat.db"
 
 [volumes.gf-data]
