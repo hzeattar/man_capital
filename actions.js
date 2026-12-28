@@ -11,7 +11,7 @@ const LABELS = {
   arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', truck_id: 'الجرار', trucks: 'الجرارات والأطنان', note: 'بيان المصروف',
   job: 'الوظيفة', category: 'نوع العمالة', pay: 'طريقة الحساب', work_days: 'أيام العمل', overtime_rate: 'أجر الساعة الإضافية', start_date: 'تاريخ البداية',
   worker_id: 'العامل', status: 'الحالة', check_in: 'الحضور', check_out: 'الانصراف', overtime: 'ساعات إضافية', trips: 'الطلعات',
-  rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية', direction: 'الاتجاه', lines: 'الأصناف',
+  rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية', unit_weight: 'وزن الوحدة (كيلو)', direction: 'الاتجاه', lines: 'الأصناف',
 };
 const VALUE_NAMES = {
   entry: KINDS, custody: { transfer: 'تحويل للعهدة', spend: 'صرف / تدبير', fee: 'مصاريف تحويل' }, stock: { in: 'وارد', out: 'منصرف' },
@@ -23,7 +23,7 @@ const WORKER_NAMES = {
   status: { present: 'حاضر', half: 'نص يوم', absent: 'غايب', leave: 'إجازة' },
 };
 const MONEY = new Set(['amount', 'opening_egp', 'opening_usd']);
-const NUMERIC = new Set(['qty', 'rate', 'truck_id', 'worker_id', 'work_days', 'overtime_rate', 'overtime', 'trips']);
+const NUMERIC = new Set(['qty', 'unit_weight', 'rate', 'truck_id', 'worker_id', 'work_days', 'overtime_rate', 'overtime', 'trips']);
 
 // كل نوع: الجدول، المسار، الحقول المسموحة، والقسم المطلوب له صلاحية تعديل
 const TYPES = {
@@ -32,8 +32,8 @@ const TYPES = {
   truck: { title: 'جرار', table: 'truck_movements', path: '/trucks/movements', fields: ['arrival_date', 'driver_name', 'cargo_type', 'coordination', 'stage', 'notes'], section: () => 'trucks' },
   warehouse: { title: 'جرار بمخزن تحت الإنشاء', table: 'warehouse_pending', path: '/trucks/warehouse', fields: ['cargo_type', 'notes'], section: () => 'trucks' },
   truck_expense: { title: 'مصروف جرار', table: 'truck_expenses', path: '/truck-expenses', fields: ['truck_id', 'date', 'kind', 'amount', 'note'], section: () => 'trucks', noUpdate: true },
-  custody: { title: 'حركة عهدة استيراد', table: 'custody', path: '/custody', fields: ['date', 'kind', 'amount', 'rate', 'description'], section: () => 'custody' },
-  stock: { title: 'حركة مخزن', table: 'stock', path: '/stock', fields: ['date', 'item', 'unit', 'kind', 'qty', 'notes'], section: () => 'stock' },
+  custody: { title: 'حركة عهدة استيراد', table: 'custody', path: '/custody', fields: ['date', 'kind', 'amount', 'rate', 'description', 'party_id'], section: () => 'custody' },
+  stock: { title: 'حركة مخزن', table: 'stock', path: '/stock', fields: ['date', 'item', 'unit', 'unit_weight', 'kind', 'qty', 'notes', 'party_id'], section: () => 'stock' },
   memo: { title: 'بند خارج الحسبة', table: 'memos', path: '/memos', fields: ['date', 'kind', 'currency', 'amount', 'description'], section: () => 'memos' },
   worker: { title: 'عامل', table: 'workers', path: '/workers', fields: ['name', 'phone', 'job', 'category', 'pay', 'rate', 'work_days', 'overtime_rate', 'start_date', 'notes', 'active'], section: () => 'workers', noVoid: true, money: ['rate', 'overtime_rate'], labels: { rate: 'الأجر', name: 'الاسم' } },
   attendance: { title: 'حضور', table: 'attendance', path: '/attendance', fields: ['worker_id', 'date', 'status', 'check_in', 'check_out', 'overtime', 'trips', 'notes'], section: () => 'workers', noUpdate: true },
@@ -53,10 +53,10 @@ op: create أو update أو void (حذف، ومعاه "reason"). في update و 
 - truck: cargo_type، driver_name، coordination، arrival_date، stage(tunnel منتظر نفق، sinai_wait منتظر التعتيق، sinai_store مخزن أبناء سيناء، crossing تم التعتيق في المعبر)، notes
 - warehouse: cargo_type، notes
 - truck_expense: truck_id (record بتاع الجرار)، kind(road طريق، scales موازين، other)، amount، note، date (إضافة أو إلغاء بس)
-- custody: kind(transfer تحويل للعهدة، spend صرف، fee مصاريف تحويل)، amount، description، rate، date
-- stock: item، unit، kind(in وارد، out منصرف)، qty، notes، date
+- custody: kind(transfer تحويل للعهدة، spend صرف، fee مصاريف تحويل)، amount، description، rate، date، party (اسم العميل لو العهدة تخصه)
+- stock: item، unit، unit_weight (كيلو للوحدة)، kind(in وارد، out منصرف)، qty، notes، date، party (لو البضاعة بتاعة عميل)
 - memo: kind(off_books أو third_party)، amount، description، date، currency
-- shipment (فاتورة بأصناف - ودي الطريقة لأي فاتورة جديدة لعميل): name عنوان الفاتورة، direction(sale فاتورة عميل، purchase فاتورة مورد)، currency(EGP أو USD)، party، date، notes، lines:[{item,pallets,qty,price}]
+- shipment (فاتورة بأصناف - ودي الطريقة لأي فاتورة جديدة لعميل): name عنوان الفاتورة، direction(sale فاتورة عميل، purchase فاتورة مورد)، currency(EGP أو USD)، party، date، notes، lines:[{item,pallets,qty,price,unit,unit_weight}] (unit: طن أو كيلو أو شيكارة أو كرتونة، و unit_weight وزن الوحدة بالكيلو)
 - الفاتورة ممكن تكون بضاعة بس، أو على جرار: trucks:[{"truck_id": record الجرار, "tons": عدد الأطنان}] أو لجرار لسه متسجلش [{"new_truck":"حمولة الجرار","tons":52}]. لو على جرار لازم الأطنان، ولو ناقصة اسأل. trucks مسموحة كمان في entry لفاتورة قديمة (goods)
 لو معلومة أساسية ناقصة (المبلغ أو النوع أو أنهي سطر بالظبط) اسأل عنها ومتكتبش البلوك. متخمنش أرقام ولا تختار سطر لو فيه أكتر من احتمال.
 - worker: name، job، phone، category(fixed ثابت، seasonal موسمي، trip بالطلعة)، pay(daily يومي، weekly أسبوعي، monthly شهري، trip بالطلعة)، rate الأجر، work_days، overtime_rate، notes، active (مفيش void)
@@ -128,7 +128,7 @@ function build(c, user, ops) {
       const isMoney = (f) => MONEY.has(f) || !!t.money?.includes(f);
       const label = (f) => t.labels?.[f] || LABELS[f];
       const current = before && Object.fromEntries(t.fields.filter((f) => !['lines', 'trucks'].includes(f)).map((f) => [f, isMoney(f) ? before[f] / 100 : before[f]]));
-      if (before && type === 'shipment') current.lines = all('SELECT item,pallets,qty,price FROM shipment_lines WHERE shipment_id=?', before.id);
+      if (before && type === 'shipment') current.lines = all('SELECT id,item,pallets,qty,price,unit,unit_weight FROM shipment_lines WHERE shipment_id=?', before.id);
       // الجرارات مبتتبعتش غير لو المستخدم طلب يغيرها
       const linked = before && ['entry', 'shipment'].includes(type) ? all(`SELECT truck_id, tons FROM truck_loads WHERE ${type === 'entry' ? 'entry_id' : 'shipment_id'}=?`, before.id) : [];
       const name = before ? before.description || before.cargo_type || before.name || before.note || before.item || '' : '';

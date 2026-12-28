@@ -212,6 +212,24 @@ function open(file) {
     tons REAL NOT NULL CHECK (tons > 0),
     CHECK ((entry_id IS NULL) <> (shipment_id IS NULL))
   )`);
+  // أوزان الأصناف (كيلو للوحدة، صفر = مش معروف)، والعهدة على عميل، وحركات المخزن المربوطة بفاتورة أو جرار
+  const column = (table, name, type) => {
+    if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  };
+  column('shipment_lines', 'unit', "TEXT NOT NULL DEFAULT ''");
+  column('shipment_lines', 'unit_weight', 'REAL NOT NULL DEFAULT 0');
+  column('custody', 'party_id', 'INTEGER REFERENCES parties(id)');
+  column('stock', 'unit_weight', 'REAL NOT NULL DEFAULT 0');
+  column('stock', 'party_id', 'INTEGER REFERENCES parties(id)');
+  column('stock', 'source_shipment_id', 'INTEGER');
+  column('stock', 'source_line_id', 'INTEGER');
+  column('stock', 'truck_id', 'INTEGER');
+  db.exec(`CREATE TABLE IF NOT EXISTS truck_load_lines (
+    id INTEGER PRIMARY KEY,
+    load_id INTEGER NOT NULL REFERENCES truck_loads(id) ON DELETE CASCADE,
+    shipment_line_id INTEGER NOT NULL REFERENCES shipment_lines(id) ON DELETE CASCADE,
+    qty REAL NOT NULL CHECK (qty > 0)
+  )`);
   if (!db.prepare('SELECT 1 FROM users').get()) {
     const password = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('base64url');
     db.prepare("INSERT INTO users (username,name,role,pass) VALUES ('admin','المدير','admin',?)").run(hashPassword(password));

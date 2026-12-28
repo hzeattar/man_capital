@@ -30,7 +30,13 @@ button.danger:hover{background:#fbefee}
 .side .brand img{width:104px;display:block}
 .side .menu{display:none}
 .links .group{display:contents}
-.links h4{font-size:12px;font-weight:400;color:#8fb5a7;padding:16px 10px 4px}
+.links details{display:block;margin-top:4px}
+.links summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:7px;color:#a9cabd;font-size:13.5px}
+.links summary::-webkit-details-marker{display:none}
+.links summary::after{content:"‹";transition:rotate .15s}
+.links details[open]>summary::after{rotate:-90deg}
+.links summary:hover{background:var(--pine-2);color:#fff}
+.links details>a{margin-inline-start:10px}
 .links a{display:block;padding:5px 10px;border-radius:7px;color:#dbe9e3;text-decoration:none}
 .links a:hover{background:var(--pine-2);color:#fff}
 .links a.on{background:#fff;color:var(--pine);font-weight:600}
@@ -129,7 +135,11 @@ dialog{border:0;border-radius:14px;padding:20px 22px;width:min(720px,calc(100vw 
 dialog::backdrop{background:rgba(8,35,27,.5)}
 dialog h3:first-child{margin-top:0;margin-bottom:14px;font-size:17px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
-.line{display:grid;grid-template-columns:2fr 1.4fr 1fr 1fr auto;gap:6px;margin-bottom:6px}
+.line{display:grid;grid-template-columns:2fr 1.4fr 1fr 1fr 1fr 1fr auto;gap:6px;margin-bottom:8px;align-items:end}
+.line label{font-size:12px;color:var(--mute);min-width:0}
+.pick{display:grid;grid-template-columns:minmax(0,1fr) 120px;gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid var(--rule)}
+.quick{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+a.client{display:inline-block;font-size:15.5px}
 .truck-box{border-top:1px solid var(--rule);margin-top:12px;padding-top:4px}
 .truck-line{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .truck-line select,.truck-line input[data-k=cargo]{flex:1 1 180px;width:0}
@@ -245,14 +255,18 @@ details.figures th,details.figures td{padding:5px 8px}
   .side .menu{display:inline-flex;background:transparent;border-color:#3b7563}
   .side .links,.side .me{display:none;width:100%}
   .side.open .links{display:grid;grid-template-columns:1fr 1fr;gap:4px}
-  .side.open .links h4{grid-column:1/-1;padding-top:8px}
+  .side.open .links details{grid-column:1/-1;margin:0}
+  .side.open .links details[open]{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+  .side.open .links summary{grid-column:1/-1;padding:9px 12px}
+  .side.open .links details:not([open])>a{display:none}
   .side.open .links a{padding:9px 12px}
   .side.open .me{display:block;margin:0;padding-top:10px;border-top:1px solid #2c6654}
   .searchbar{position:static;padding:8px 14px}
   main{padding:14px 14px 40px}
   .demo{padding-inline:14px}
   .grid2{grid-template-columns:1fr}
-  .line{grid-template-columns:1fr 1fr}
+  .line{grid-template-columns:1fr 1fr;border-bottom:1px solid var(--rule);padding-bottom:8px}
+  .quick>*{flex:1 1 40%}
   input,select{font-size:16px;height:42px}
 }
 /* على الموبايل كل سطر في الجدول يبقى كارت مقروء */
@@ -293,7 +307,7 @@ details.figures th,details.figures td{padding:5px 8px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 @media print{
   @page{margin:12mm}
-  .side,.searchbar,.actions,.filters,.act,#toast,.dash,.chat,.demo{display:none!important}
+  .side,.searchbar,.quick,.actions,.filters,.act,#toast,.dash,.chat,.demo{display:none!important}
   .shell{display:block} body{font-size:11.5px;background:#fff}
   main{padding:0;max-width:none}
   .letterhead{display:flex;align-items:center;gap:14px;border-bottom:2px solid var(--pine);padding-bottom:8px;margin-bottom:12px}

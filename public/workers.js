@@ -270,5 +270,5 @@ async function trashPage() {
   ];
 }
 
-PAGES.splice(PAGES.findIndex((p) => p[0] === 'stock'), 0, ['workers', 'العمال والأجور', () => can('workers'), workersPage, 'متابعة']);
+PAGES.splice(PAGES.findIndex((p) => p[0] === 'memos'), 0, ['workers', 'العمال والأجور', () => can('workers'), workersPage, 'المتابعة']);
 PAGES.splice(PAGES.findIndex((p) => p[0] === 'audit') + 1, 0, ['trash', 'سلة المحذوفات', () => me.role === 'admin', trashPage, 'الإدارة']);

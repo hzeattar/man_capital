@@ -109,7 +109,16 @@ const byRef = (a, b) => (parseFloat(a.ref) || Infinity) - (parseFloat(b.ref) || 
 const serial = (e, i) => (e.ref ? (Number.isFinite(Number(e.ref)) ? Number(e.ref) : e.ref) : i + 1);
 
 // ---------- الفواتير ----------
-const invoiceLines = (s) => (s.lines || []).map((l) => `${l.item}${l.pallets ? ' (' + l.pallets + ')' : ''}: ${l.qty} × ${l.price}`).join('، ');
+const round3 = (v) => Math.round(v * 1000) / 1000;
+const lineWeight = (l) => round3(l.qty * (l.unit_weight || 0)); // كيلو
+const weightText = (kg) => (kg >= 1000 ? `${round3(kg / 1000)} طن` : `${round3(kg)} كيلو`);
+// إجمالي وزن الفاتورة، ولو فيه أصناف من غير وزن بنقول إنه ناقص
+const invoiceWeight = (s) => {
+  const lines = s.lines || [], kg = lines.reduce((t, l) => t + lineWeight(l), 0);
+  return kg ? weightText(kg) + (lines.some((l) => !l.unit_weight) ? ' (فيه أصناف من غير وزن)' : '') : '';
+};
+const invoiceLines = (s) => (s.lines || []).map((l) => `${l.item}${l.pallets ? ' (' + l.pallets + ')' : ''}: ${l.qty}${l.unit ? ' ' + l.unit : ''} × ${l.price}`).join('، ')
+  + (invoiceWeight(s) ? ' — إجمالي الوزن: ' + invoiceWeight(s) : '');
 const truckText = (x) => (x.trucks?.length ? 'على جرار: ' + x.trucks.map((t) => `${t.truck} (${t.tons} طن)`).join(' + ') : '');
 // العنوان التلقائي هو أسماء الأصناف، فمنكررهوش
 const invoiceTitle = (name, s) => (name === (s.lines || []).map((l) => l.item).join(' + ') ? invoiceLines(s) : `${name}: ${invoiceLines(s)}`);
@@ -173,7 +182,7 @@ function dollarSheet({ shipments, usdEntries, custody, stamp }) {
         const last = rows.length;
         const qty = s.lines.reduce((a, l) => a + l.qty, 0), value = s.lines.reduce((a, l) => a + l.total, 0);
         all += value;
-        rows.push([total('إجمالي ' + s.name + (truckText(s) ? ' — ' + truckText(s) : '')), total(''), total(''), sumOf('D', first, last, qty), total(''), sumOf('F', first, last, toPounds(value))]);
+        rows.push([total('إجمالي ' + s.name + (invoiceWeight(s) ? ' — الوزن: ' + invoiceWeight(s) : '') + (truckText(s) ? ' — ' + truckText(s) : '')), total(''), total(''), sumOf('D', first, last, qty), total(''), sumOf('F', first, last, toPounds(value))]);
         totals.push({ row: rows.length, name: s.name, value: toPounds(value) });
       }
       if (!totals.length) return null;
@@ -207,7 +216,7 @@ function dollarSheet({ shipments, usdEntries, custody, stamp }) {
       const list = custody.filter((r) => kinds.includes(r.kind)).sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
       const value = toPounds(list.reduce((a, r) => a + r.amount, 0));
       const first = rows.length + 1;
-      for (const r of list) rows.push([r.description, toPounds(r.amount), slash(r.date), r.rate || '']);
+      for (const r of list) rows.push([r.description + (r.party ? ' — ' + r.party : ''), toPounds(r.amount), slash(r.date), r.rate || '']);
       const last = rows.length;
       rows.push([total(label), list.length ? sumOf('B', first, last, value) : { v: 0, s: ST.totalNum }, total(''), total('')]);
       return { row: rows.length, value };
@@ -288,16 +297,30 @@ function accountSheets(data) {
   if (memos || stock) {
     section('رابعاً: بنود متابعة وجرد المخزن الحالي');
     for (const m of memos || []) add(m.description, toPounds(m.amount), m.currency === 'USD' ? 'بالدولار' : 'خارج الحسبة الرئيسية');
-    if (stock) add('جرد المخزن الحالي المتبقي', stockLeft(stock).filter((s) => s.qty).map((s) => `${s.qty} ${s.unit} ${s.item}`).join(' + ') || 'المخزن فاضي');
+    if (stock) add('جرد المخزن الحالي المتبقي', stockLeft(stock).filter((s) => s.qty).map((s) => `${s.qty} ${s.unit} ${s.item}${s.party ? ' (' + s.party + ')' : ''}`).join(' + ') || 'المخزن فاضي');
   }
   const summary = { name: 'الملخص العام', freeze: 2, widths: [58, 22, 60], rows };
-  return [summary, ...['freight', 'goods', 'expense', 'receipt', 'supplier'].map((k) => books[k]?.sheet), usd?.sheet].filter(Boolean);
+  const own = data.partyCustody?.length ? custodySheet(data.partyCustody, data.party, stamp) : null;
+  return [summary, ...['freight', 'goods', 'expense', 'receipt', 'supplier'].map((k) => books[k]?.sheet), usd?.sheet, own].filter(Boolean);
+}
+// عهدة العميل: للمتابعة، مش داخلة في رصيده
+function custodySheet(list, party, stamp) {
+  const names = { transfer: 'تحويل للعهدة', spend: 'تدبير / صرف', fee: 'مصاريف تحويل' };
+  const rows = [titleRow(`عهدة الاستيراد${party ? ' - ' + party : ''} (تحديث ${stamp})`, 6), headRow('م', 'النوع', 'التفاصيل', 'المبلغ (جنيه)', 'التاريخ', 'سعر الصرف')];
+  list.forEach((r, i) => rows.push([i + 1, names[r.kind], r.description, toPounds(r.amount), slash(r.date), r.rate || '']));
+  const end = rows.length;
+  const part = (sign) => toPounds(list.filter((r) => (r.kind === 'transfer') === sign).reduce((a, r) => a + r.amount, 0));
+  const line = (label, value, f) => rows.push([total(''), total(label), total(''), { v: value, s: ST.totalNum, f }, total(''), total('')]);
+  line('إجمالي المحول للعهدة', part(true), `SUMIF(B3:B${end},"${names.transfer}",D3:D${end})`);
+  line('إجمالي المصروف من العهدة', part(false), `SUM(D3:D${end})-D${end + 1}`);
+  line('المتبقي من العهدة', part(true) - part(false), `D${end + 1}-D${end + 2}`);
+  return { name: 'العهدة', freeze: 2, widths: [6, 20, 50, 18, 16, 12], rows };
 }
 function stockLeft(list) {
   const map = new Map();
   for (const r of list) {
-    const key = r.item + '|' + r.unit;
-    const s = map.get(key) || { item: r.item, unit: r.unit, qty: 0 };
+    const key = r.item + '|' + r.unit + '|' + (r.party_id || '');
+    const s = map.get(key) || { item: r.item, unit: r.unit, party: r.party, qty: 0 };
     s.qty = Math.round((s.qty + (r.kind === 'in' ? r.qty : -r.qty)) * 1000) / 1000;
     map.set(key, s);
   }
@@ -360,10 +383,13 @@ function truckSheets({ movements, warehouse }, expenses = []) {
   }
   const cargo = [titleRow('الفواتير والأطنان على الجرارات', 6), headRow('م', 'الجرار', 'العميل / المورد', 'الفاتورة', 'الأطنان', 'التنسيق')];
   trucks.forEach((m, i) => {
-    for (const l of m.loads?.length ? m.loads : [null]) cargo.push([i + 1, m.cargo_type, l?.party || '', l?.name || (l ? '' : 'من غير فاتورة'), l ? l.tons : '', m.coordination]);
+    const items = (l) => (l.items?.length ? ' — ' + l.items.map((x) => `${x.item}: ${x.qty} ${x.unit}`).join('، ') : '');
+    for (const l of m.loads || []) cargo.push([i + 1, m.cargo_type, l.party || '', (l.name || '') + items(l), l.tons, m.coordination]);
+    for (const x of m.stock || []) cargo.push([i + 1, m.cargo_type, x.party || '', `من المخزن — ${x.item}: ${x.qty} ${x.unit}`, round3(x.qty * x.unit_weight / 1000) || '', m.coordination]);
+    if (!m.loads?.length && !m.stock?.length) cargo.push([i + 1, m.cargo_type, '', 'من غير فاتورة', '', m.coordination]);
   });
   const lastLoad = cargo.length;
-  cargo.push([total('-'), total('الإجمالي'), total(''), total(''), sumOf('E', 3, lastLoad, Math.round(trucks.reduce((a, m) => a + (m.loads || []).reduce((t, l) => t + l.tons, 0), 0) * 1000) / 1000), total('')]);
+  cargo.push([total('-'), total('الإجمالي'), total(''), total(''), sumOf('E', 3, lastLoad, round3(trucks.reduce((a, m) => a + tonsOf(m), 0))), total('')]);
   return [main, { name: 'الفواتير والأطنان', freeze: 2, widths: [6, 42, 24, 50, 12, 18], rows: cargo }, { name: 'ملخص موقف وحركة جرارات التصدير', freeze: 3, widths: [40, 12, 50], rows: summary },
     { name: 'مدة الانتظار والمصروفات', freeze: 2, widths: [6, 42, 16, 20, 16, 18, 16, 14, 14, 20], rows: extra }];
 }

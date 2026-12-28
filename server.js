@@ -94,6 +94,26 @@ function createApp(dbFile) {
   const existing = (table, id) => get(`SELECT * FROM ${table} WHERE id=?`, id) || fail(404, 'غير موجود');
   const live = (table, id) => { const r = existing(table, id); if (r.voided) fail(409, 'الحركة ملغاة'); return r; };
 
+  // ---------- كميات أصناف الفاتورة: اتحملت على جرارات، اترحلت للمخزن، والمتبقي ----------
+  const roundQty = (v) => Math.round(v * 1000) / 1000;
+  // حركات المخزن بتاعة جرار محذوف مبتتحسبش، وبترجع لو الجرار رجع
+  const LIVE_STOCK = 'voided IS NULL AND (truck_id IS NULL OR truck_id IN (SELECT id FROM truck_movements WHERE voided IS NULL))';
+  const lineUsed = (lineId) => ({
+    loaded: roundQty(get(`SELECT COALESCE(SUM(x.qty),0) q FROM truck_load_lines x JOIN truck_loads l ON l.id=x.load_id
+      JOIN truck_movements t ON t.id=l.truck_id WHERE x.shipment_line_id=? AND t.voided IS NULL`, lineId).q),
+    stored: roundQty(get(`SELECT COALESCE(SUM(qty),0) q FROM stock WHERE source_line_id=? AND kind='in' AND ${LIVE_STOCK}`, lineId).q),
+  });
+  const shipmentLines = (id) => all('SELECT id,item,pallets,qty,price,total,unit,unit_weight FROM shipment_lines WHERE shipment_id=? ORDER BY id', id).map((l) => {
+    const used = lineUsed(l.id);
+    return { ...l, ...used, remaining: roundQty(l.qty - used.loaded - used.stored) };
+  });
+  const checkAllocations = () => {
+    for (const l of all('SELECT l.id,l.item,l.qty FROM shipment_lines l JOIN shipments s ON s.id=l.shipment_id WHERE s.voided IS NULL')) {
+      const used = lineUsed(l.id);
+      if (roundQty(used.loaded + used.stored) > l.qty + 1e-9) fail(400, `الكمية المتبقية من «${l.item}» في الفاتورة لا تكفي`);
+    }
+  };
+
   // ---------- أطنان الفواتير على الجرارات ----------
   // key: entry_id أو shipment_id. الجرار المحذوف مبيظهرش
   function loadsBy(key) {
@@ -129,8 +149,10 @@ function createApp(dbFile) {
   }
   function saveLoads(user, key, id, loads) {
     if (loads === undefined) return;
-    // روابط الجرارات المحذوفة بتفضل عشان ترجع لو الجرار رجع
-    run(`DELETE FROM truck_loads WHERE ${key}=? AND truck_id IN (SELECT id FROM truck_movements WHERE voided IS NULL)`, id);
+    // روابط الجرارات المحذوفة بتفضل عشان ترجع لو الجرار رجع.
+    // الرابط اللي لسه موجود بيتحدث مكانه عشان أصنافه المحملة متتمسحش
+    const current = all(`SELECT l.id, l.truck_id FROM truck_loads l JOIN truck_movements t ON t.id=l.truck_id WHERE l.${key}=? AND t.voided IS NULL`, id);
+    const kept = new Set();
     for (const l of loads) {
       let truck_id = l.truck_id;
       if (!truck_id) {
@@ -138,8 +160,11 @@ function createApp(dbFile) {
         truck_id = insert('truck_movements', { ...row, ...features.moveStage(null, ''), created_by: user.id });
         log(user, 'create', 'truck_movements:' + truck_id, row);
       }
-      insert('truck_loads', { truck_id, [key]: id, tons: l.tons });
+      const old = current.find((c) => c.truck_id === truck_id);
+      if (old) { update('truck_loads', old.id, { tons: l.tons }); kept.add(old.id); }
+      else insert('truck_loads', { truck_id, [key]: id, tons: l.tons });
     }
+    for (const c of current) if (!kept.has(c.id)) run('DELETE FROM truck_loads WHERE id=?', c.id);
   }
   const loadRows = (key, id) => all(`SELECT l.truck_id, t.cargo_type truck, l.tons FROM truck_loads l JOIN truck_movements t ON t.id=l.truck_id WHERE l.${key}=? ORDER BY l.id`, id);
 
@@ -152,7 +177,7 @@ function createApp(dbFile) {
     for (const r of rows) if (byEntry.has(r.id)) r.trucks = byEntry.get(r.id);
     // فاتورة الجنيه بتتحسب ضمن فواتير البضائع / المشتريات، وفاتورة الدولار في حساب الدولار
     for (const s of all('SELECT * FROM shipments WHERE party_id=? AND currency=? AND voided IS NULL', partyId, currency)) {
-      const lines = all('SELECT item,pallets,qty,price,total FROM shipment_lines WHERE shipment_id=?', s.id);
+      const lines = shipmentLines(s.id);
       const sale = s.direction === 'sale';
       rows.push({ id: s.id, date: s.date, kind: currency === 'USD' ? 'shipment_' + s.direction : sale ? 'goods' : 'purchase', invoice: true, direction: s.direction,
         currency, party_id: s.party_id, amount: s.total, description: s.name, notes: s.notes, method: '', lines, trucks: byShipment.get(s.id) || [],
@@ -180,6 +205,9 @@ function createApp(dbFile) {
       };
       out[currency] = { opening: start, debit, credit, balance, rows, totals };
     }
+    // العهدة للمتابعة بس: مبتدخلش في رصيد العميل
+    out.custody = all('SELECT id,date,kind,amount,rate,description FROM custody WHERE party_id=? AND voided IS NULL ORDER BY date,id', party.id)
+      .filter((r) => (!from || r.date >= from) && (!to || r.date <= to));
     return out;
   }
   const partyBalances = () => all('SELECT * FROM parties ORDER BY name').map((p) => {
@@ -219,8 +247,12 @@ function createApp(dbFile) {
     custody.balance = custody.transfer - custody.spent;
     return { egp, usd, custody, trucks: truckSummary(), stock: stockBalances(), memos: all('SELECT kind,currency,SUM(amount) total FROM memos WHERE voided IS NULL GROUP BY kind,currency') };
   }
+  // الرصيد لكل صنف ووحدة وصاحب (بضاعة عميل متحفظة باسمه، أو بضاعة الشركة)
   const stockBalances = () => all(
-    "SELECT item,unit,ROUND(SUM(CASE kind WHEN 'in' THEN qty ELSE -qty END),3) qty FROM stock WHERE voided IS NULL GROUP BY item,unit ORDER BY item");
+    `SELECT s.item, s.unit, s.party_id, p.name party, ROUND(SUM(CASE s.kind WHEN 'in' THEN s.qty ELSE -s.qty END),3) qty, MAX(s.unit_weight) unit_weight
+     FROM stock s LEFT JOIN parties p ON p.id=s.party_id
+     WHERE s.voided IS NULL AND (s.truck_id IS NULL OR s.truck_id IN (SELECT id FROM truck_movements WHERE voided IS NULL))
+     GROUP BY s.item, s.unit, s.party_id ORDER BY s.item, p.name`);
 
   // ---------- الحركات المسجلة ----------
   const parseEntry = (b) => {
@@ -240,7 +272,12 @@ function createApp(dbFile) {
       const qty = num(l.qty, 'الكمية'), price = num(l.price, 'السعر');
       if (qty <= 0 || price <= 0) fail(400, 'الكمية والسعر لازم أكبر من صفر');
       if (qty * price > MAX_MONEY) fail(400, 'قيمة الصنف كبيرة جداً');
-      return { item: str(l.item, 'الصنف', { required: true }), pallets: str(l.pallets, 'البالتات', { max: 100 }), qty, price, total: Math.round(Number((qty * price * 100).toFixed(6))) };
+      const unit = str(l.unit, 'الوحدة', { max: 30 });
+      const given = l.unit_weight !== undefined && l.unit_weight !== null && String(l.unit_weight).trim() !== '';
+      const unit_weight = given ? num(l.unit_weight, 'وزن الوحدة') : unit === 'طن' ? 1000 : unit === 'كيلو' ? 1 : 0;
+      if (unit_weight < 0 || unit_weight > 1e6) fail(400, 'وزن الوحدة غير صحيح');
+      return { id: Number(l.id) || 0, item: str(l.item, 'الصنف', { required: true }), pallets: str(l.pallets, 'البالتات', { max: 100 }), qty, price,
+        total: Math.round(Number((qty * price * 100).toFixed(6))), unit, unit_weight };
     });
     if (lines.reduce((t, l) => t + l.total, 0) > MAX_MONEY * 100) fail(400, 'إجمالي الفاتورة كبير جداً');
     return { lines, head: { currency: oneOf(b.currency || 'USD', ['EGP', 'USD'], 'العملة'), date: date(b.date), name: str(b.name, 'عنوان الفاتورة', { required: true, max: 200 }), direction: oneOf(b.direction, ['sale', 'purchase'], 'النوع'),
@@ -264,9 +301,10 @@ function createApp(dbFile) {
   // جداول بسيطة: عهدة، مخزن، بنود خارج الحسبة
   const SIMPLE = {
     custody: (b) => ({ date: date(b.date), kind: oneOf(b.kind, ['transfer', 'spend', 'fee'], 'النوع'), amount: positiveCents(b.amount, 'المبلغ'),
-      rate: b.rate ? num(b.rate, 'سعر الصرف') : null, description: str(b.description, 'البيان', { required: true }) }),
+      rate: b.rate ? num(b.rate, 'سعر الصرف') : null, description: str(b.description, 'البيان', { required: true }), party_id: partyRef(b.party_id) }),
     stock: (b) => ({ date: date(b.date), item: str(b.item, 'الصنف', { required: true, max: 200 }), unit: str(b.unit, 'الوحدة', { max: 30 }),
-      kind: oneOf(b.kind, ['in', 'out'], 'النوع'), qty: num(b.qty, 'الكمية') > 0 ? num(b.qty, 'الكمية') : fail(400, 'الكمية لازم أكبر من صفر'), notes: str(b.notes, 'الملاحظات') }),
+      kind: oneOf(b.kind, ['in', 'out'], 'النوع'), qty: num(b.qty, 'الكمية') > 0 ? num(b.qty, 'الكمية') : fail(400, 'الكمية لازم أكبر من صفر'), notes: str(b.notes, 'الملاحظات'),
+      party_id: partyRef(b.party_id), unit_weight: b.unit_weight ? Math.max(0, num(b.unit_weight, 'وزن الوحدة')) : 0 }),
     memos: (b) => ({ date: date(b.date), kind: oneOf(b.kind, ['off_books', 'third_party'], 'النوع'), currency: oneOf(b.currency || 'EGP', ['EGP', 'USD'], 'العملة'),
       amount: cents(b.amount, 'المبلغ'), description: str(b.description, 'البيان', { required: true }) }),
   };
@@ -458,7 +496,9 @@ function createApp(dbFile) {
   });
   route('GET', '/statement/(\\d+)', ({ user, id, url }) => {
     need(user, 'reports');
-    return statement(id, url.searchParams.get('from'), url.searchParams.get('to'));
+    const out = statement(id, url.searchParams.get('from'), url.searchParams.get('to'));
+    if (!can(user, 'custody')) out.custody = [];
+    return out;
   });
   route('GET', '/search', ({ user, url }) => search(user, (url.searchParams.get('q') || '').slice(0, 100)));
   route('GET', '/summary', ({ user }) => { need(user, 'reports'); return summary(); });
@@ -508,21 +548,35 @@ function createApp(dbFile) {
 
   route('GET', '/shipments', ({ user }) => {
     if (!can(user, 'usd') && !can(user, 'goods')) fail(403, 'ليس لديك صلاحية');
-    const lines = all('SELECT * FROM shipment_lines ORDER BY id');
     return withTrucks(all('SELECT s.*, p.name party FROM shipments s LEFT JOIN parties p ON p.id=s.party_id ORDER BY s.date DESC, s.id DESC'), 'shipment_id')
-      .filter((s) => can(user, invoiceSection(s))).map((s) => ({ ...s, lines: lines.filter((l) => l.shipment_id === s.id) }));
+      .filter((s) => can(user, invoiceSection(s))).map((s) => ({ ...s, lines: shipmentLines(s.id) }));
   });
+  // السطر الموجود بيتحدث مكانه عشان الكميات المحملة والمترحلة تفضل مربوطة بيه
   const saveLines = (id, lines) => {
-    run('DELETE FROM shipment_lines WHERE shipment_id=?', id);
-    for (const l of lines) insert('shipment_lines', { shipment_id: id, ...l });
+    const old = shipmentLines(id);
+    const taken = new Set();
+    for (const { id: given, ...l } of lines) {
+      const match = old.find((o) => o.id === given && !taken.has(o.id)) || (!given && old.find((o) => o.item === l.item && !taken.has(o.id)));
+      if (!match) { insert('shipment_lines', { shipment_id: id, ...l }); continue; }
+      taken.add(match.id);
+      const used = roundQty(match.loaded + match.stored);
+      if (used > 0 && (match.item !== l.item || match.unit !== l.unit)) fail(400, `«${match.item}» اتحمل منه أو اترحل للمخزن، مينفعش تغير اسمه أو وحدته`);
+      if (l.qty < used - 1e-9) fail(400, `«${match.item}» اتصرف منه ${used}، مينفعش الكمية تبقى أقل من كده`);
+      update('shipment_lines', match.id, l);
+    }
+    for (const o of old.filter((x) => !taken.has(x.id))) {
+      if (o.loaded + o.stored > 0) fail(400, `«${o.item}» اتحمل منه أو اترحل للمخزن، مينفعش يتمسح`);
+      run('DELETE FROM shipment_lines WHERE id=?', o.id);
+    }
   };
+  const storedFrom = (shipmentId) => get(`SELECT 1 x FROM stock WHERE source_shipment_id=? AND ${LIVE_STOCK}`, shipmentId);
   route('POST', '/shipments', ({ user, body }) => {
     const { head, lines } = parseShipment(body);
     need(user, invoiceSection(head), 'edit');
     const loads = parseLoads(user, body.trucks);
     return tx(() => {
       const id = insert('shipments', { ...head, created_by: user.id });
-      saveLines(id, lines);
+      saveLines(id, lines.map((l) => ({ ...l, id: 0 })));
       saveLoads(user, 'shipment_id', id, loads);
       log(user, 'create', 'shipments:' + id, { ...head, lines, ...(loads?.length ? { trucks: loadRows('shipment_id', id) } : {}) });
       return { id };
@@ -535,7 +589,8 @@ function createApp(dbFile) {
     need(user, invoiceSection(head), 'edit');
     const loads = parseLoads(user, body.trucks);
     return tx(() => {
-      const oldLines = all('SELECT item,pallets,qty,price,total FROM shipment_lines WHERE shipment_id=?', id);
+      const oldLines = all('SELECT item,pallets,qty,price,total,unit,unit_weight FROM shipment_lines WHERE shipment_id=?', id);
+      if ((head.party_id !== before.party_id || head.direction !== before.direction) && storedFrom(id)) fail(400, 'الفاتورة اترحل منها للمخزن، احذف حركة المخزن الأول');
       const oldLoads = loadRows('shipment_id', id);
       update('shipments', id, head);
       saveLines(id, lines);
@@ -546,6 +601,7 @@ function createApp(dbFile) {
   });
   route('POST', '/shipments/(\\d+)/void', ({ user, body, id }) => {
     need(user, invoiceSection(live('shipments', id)), 'edit');
+    if (storedFrom(id)) fail(400, 'الفاتورة اترحل منها للمخزن، احذف حركة المخزن الأول');
     voidRow('shipments', user, id, body);
     return {};
   });
@@ -581,6 +637,75 @@ function createApp(dbFile) {
     return {};
   });
 
+  // ---------- تحميل الجرار بالأصناف: من فاتورة عميل و/أو من المخزن ----------
+  const newTruck = (user, cargo) => {
+    const row = { arrival_date: '', driver_name: '', cargo_type: str(cargo, 'حمولة الجرار الجديد', { required: true, max: 200 }), coordination: '', stage: '', notes: '' };
+    const id = insert('truck_movements', { ...row, ...features.moveStage(null, ''), created_by: user.id });
+    log(user, 'create', 'truck_movements:' + id, row);
+    return { id, ...row };
+  };
+  const list = (v) => (Array.isArray(v) && v.length <= 200 ? v : v === undefined ? [] : fail(400, 'بيانات غير صحيحة'));
+  route('POST', '/truck-load', ({ user, body }) => {
+    need(user, 'trucks', 'edit');
+    const items = list(body.items).map((x) => ({ line_id: Number(x?.line_id), qty: num(x?.qty, 'الكمية') }));
+    const fromStock = list(body.stock).map((x) => ({ item: str(x?.item, 'الصنف', { required: true }), unit: str(x?.unit, 'الوحدة', { max: 30 }), party_id: partyRef(x?.party_id), qty: num(x?.qty, 'الكمية') }));
+    if (!items.length && !fromStock.length) fail(400, 'اكتب الكمية اللي هتتحمل');
+    if ([...items, ...fromStock].some((x) => !(x.qty > 0))) fail(400, 'الكمية لازم أكبر من صفر');
+    if (fromStock.length) need(user, 'stock', 'edit');
+    const day = body.date ? date(body.date) : new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' });
+    return tx(() => {
+      const truck = Number(body.truck_id) ? live('truck_movements', Number(body.truck_id)) : newTruck(user, body.new_truck);
+      const detail = { truck: truck.cargo_type };
+      if (items.length) {
+        const s = live('shipments', Number(body.shipment_id) || 0);
+        need(user, invoiceSection(s), 'edit');
+        if (s.direction !== 'sale') fail(400, 'التحميل من فواتير العملاء بس');
+        const lines = new Map(shipmentLines(s.id).map((l) => [l.id, l]));
+        const load = get('SELECT * FROM truck_loads WHERE truck_id=? AND shipment_id=?', truck.id, s.id);
+        const load_id = load?.id ?? insert('truck_loads', { truck_id: truck.id, shipment_id: s.id, tons: 0.001 });
+        for (const x of items) {
+          const line = lines.get(x.line_id) || fail(400, 'الصنف مش في الفاتورة دي');
+          const had = get('SELECT id,qty FROM truck_load_lines WHERE load_id=? AND shipment_line_id=?', load_id, line.id);
+          if (had) update('truck_load_lines', had.id, { qty: roundQty(had.qty + x.qty) });
+          else insert('truck_load_lines', { load_id, shipment_line_id: line.id, qty: x.qty });
+        }
+        checkAllocations();
+        const computed = roundQty(get('SELECT COALESCE(SUM(x.qty*l.unit_weight),0)/1000.0 t FROM truck_load_lines x JOIN shipment_lines l ON l.id=x.shipment_line_id WHERE x.load_id=?', load_id).t);
+        const manual = body.tons !== undefined && body.tons !== '' ? parseTons(body.tons) : 0;
+        const tons = manual || computed || load?.tons || fail(400, 'اكتب أطنان الحمولة (الأصناف دي من غير وزن)');
+        update('truck_loads', load_id, { tons });
+        Object.assign(detail, { description: s.name, tons, items: items.map((x) => ({ item: lines.get(x.line_id).item, qty: x.qty })) });
+      }
+      for (const x of fromStock) {
+        const have = stockBalances().find((b) => b.item === x.item && b.unit === x.unit && (b.party_id ?? null) === x.party_id);
+        if (!have || have.qty < x.qty - 1e-9) fail(400, `الموجود من «${x.item}» في المخزن ${have?.qty || 0} بس`);
+        insert('stock', { date: day, item: x.item, unit: x.unit, unit_weight: have.unit_weight, kind: 'out', qty: x.qty, party_id: x.party_id,
+          truck_id: truck.id, notes: 'تحميل على جرار: ' + truck.cargo_type, created_by: user.id });
+      }
+      if (fromStock.length) detail.stock = fromStock.map((x) => ({ item: x.item, qty: x.qty }));
+      checkStock();
+      log(user, 'create', 'truck_loads:' + truck.id, detail);
+      return { truck_id: truck.id };
+    });
+  });
+  // باقي فاتورة العميل (اللي ماتحملش على جرار) بيدخل المخزن باسمه. حساب العميل مبيتغيرش
+  route('POST', '/shipments/(\\d+)/to-stock', ({ user, id }) => {
+    need(user, 'stock', 'edit');
+    const s = live('shipments', id);
+    need(user, invoiceSection(s), 'edit');
+    if (s.direction !== 'sale') fail(400, 'الترحيل لفواتير العملاء بس');
+    return tx(() => {
+      const rest = shipmentLines(s.id).filter((l) => l.remaining > 0);
+      if (!rest.length) fail(400, 'مفيش باقي من الفاتورة دي');
+      const day = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' });
+      for (const l of rest) insert('stock', { date: day, item: l.item, unit: l.unit, unit_weight: l.unit_weight, kind: 'in', qty: l.remaining, party_id: s.party_id,
+        source_shipment_id: s.id, source_line_id: l.id, notes: 'باقي فاتورة: ' + s.name, created_by: user.id });
+      log(user, 'create', 'stock:shipment-' + s.id, { description: s.name, items: rest.map((l) => ({ item: l.item, qty: l.remaining })) });
+      return { moved: rest.length };
+    });
+  });
+  route('GET', '/stock-balances', ({ user }) => { need(user, 'stock'); return stockBalances().filter((b) => b.qty > 0); });
+
   route('GET', '/trucks', ({ user }) => {
     need(user, 'trucks');
     const movements = all(
@@ -594,9 +719,12 @@ function createApp(dbFile) {
         e.kind, p.name party FROM truck_loads l LEFT JOIN entries e ON e.id=l.entry_id LEFT JOIN shipments s ON s.id=l.shipment_id
       LEFT JOIN parties p ON p.id=COALESCE(e.party_id, s.party_id) WHERE e.voided IS NULL AND s.voided IS NULL ORDER BY l.id`)
       .map((l) => (can(user, l.entry_id ? sectionOf(l.kind, l.currency) : invoiceSection(l))
-        ? { id: l.id, truck_id: l.truck_id, tons: l.tons, kind: l.entry_id ? 'entry' : 'shipment', invoice_id: l.entry_id || l.shipment_id, name: l.name, party: l.party || '', currency: l.currency }
+        ? { id: l.id, truck_id: l.truck_id, tons: l.tons, kind: l.entry_id ? 'entry' : 'shipment', invoice_id: l.entry_id || l.shipment_id, name: l.name, party: l.party || '', currency: l.currency,
+          items: all('SELECT s.item, s.unit, x.qty FROM truck_load_lines x JOIN shipment_lines s ON s.id=x.shipment_line_id WHERE x.load_id=? ORDER BY x.id', l.id) }
         : { truck_id: l.truck_id, tons: l.tons }));
-    return { movements: movements.map((m) => ({ ...m, loads: loads.filter((l) => l.truck_id === m.id) })), warehouse, summary: truckSummary() };
+    const taken = all('SELECT s.id, s.truck_id, s.item, s.unit, s.qty, s.unit_weight, p.name party FROM stock s LEFT JOIN parties p ON p.id=s.party_id WHERE s.truck_id IS NOT NULL AND s.voided IS NULL ORDER BY s.id')
+      .map((s) => (can(user, 'stock') ? s : { ...s, party: '' }));
+    return { movements: movements.map((m) => ({ ...m, loads: loads.filter((l) => l.truck_id === m.id), stock: taken.filter((s) => s.truck_id === m.id) })), warehouse, summary: truckSummary() };
   });
   route('POST', '/trucks/movements', ({ user, body }) => {
     need(user, 'trucks', 'edit');
@@ -642,7 +770,12 @@ function createApp(dbFile) {
   });
 
   for (const [table, parse] of Object.entries(SIMPLE)) {
-    route('GET', `/${table}`, ({ user }) => { need(user, table); return all(`SELECT * FROM ${table} ORDER BY date DESC, id DESC`); });
+    route('GET', `/${table}`, ({ user }) => {
+      need(user, table);
+      if (table === 'memos') return all('SELECT * FROM memos ORDER BY date DESC, id DESC');
+      const hidden = table === 'stock' ? 'WHERE t.truck_id IS NULL OR t.truck_id IN (SELECT id FROM truck_movements WHERE voided IS NULL)' : '';
+      return all(`SELECT t.*, p.name party FROM ${table} t LEFT JOIN parties p ON p.id=t.party_id ${hidden} ORDER BY t.date DESC, t.id DESC`);
+    });
     route('POST', `/${table}`, ({ user, body }) => {
       need(user, table, 'edit');
       const row = parse(body);
@@ -656,6 +789,7 @@ function createApp(dbFile) {
     route('PUT', `/${table}/(\\d+)`, ({ user, body, id }) => {
       need(user, table, 'edit');
       const before = live(table, id);
+      if (before.truck_id || before.source_line_id) fail(400, 'الحركة دي جاية من جرار أو فاتورة: احذفها بدل ما تعدلها');
       const row = parse(body);
       return tx(() => {
         update(table, id, row);
@@ -765,6 +899,8 @@ function createApp(dbFile) {
   function removeForever(user, table, row) {
     const detail = { ...row };
     if (table === 'truck_movements') {
+      detail.stock = all('SELECT item,unit,qty FROM stock WHERE truck_id=?', row.id);
+      run('DELETE FROM stock WHERE truck_id=?', row.id);
       detail.expenses = all('SELECT * FROM truck_expenses WHERE truck_id=?', row.id);
       run('DELETE FROM truck_expenses WHERE truck_id=?', row.id);
       detail.loads = all('SELECT entry_id, shipment_id, tons FROM truck_loads WHERE truck_id=?', row.id);
@@ -796,7 +932,8 @@ function createApp(dbFile) {
     return tx(() => {
       if (action === 'restore') {
         try { update(table, row.id, { voided: null }); } catch (e) { if (/UNIQUE/.test(e.message)) fail(409, 'فيه حضور متسجل للعامل ده في نفس اليوم'); throw e; }
-        if (table === 'stock') checkStock();
+        if (['stock', 'truck_movements'].includes(table)) checkStock();
+        if (['stock', 'truck_movements', 'shipments'].includes(table)) checkAllocations();
       } else {
         removeForever(user, table, row);
         return {};
