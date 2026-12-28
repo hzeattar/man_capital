@@ -24,11 +24,12 @@ const xml = (v) => String(v ?? '').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '').
 // أنماط الخلايا (الترتيب مهم: رقم النمط = مكانه في cellXfs)
 const ST = { text: 1, num: 2, title: 3, head: 4, total: 5, totalNum: 6, section: 7, green: 8, blue: 9, orange: 10, yellow: 11, int: 12 };
 const STYLES = (() => {
-  const fills = ['0E3B30', 'DCE8E2', 'FDE9B8', 'E9EFEC', 'C6EFCE', 'BDD7EE', 'F8CBAD', 'FFF2A8'];
+  const c = globalThis.BRAND?.excel || { main: '0E3B30', head: 'DCE8E2', section: 'E9EFEC' };
+  const fills = [c.main, c.head, 'FDE9B8', c.section, 'C6EFCE', 'BDD7EE', 'F8CBAD', 'FFF2A8'];
   const xf = (font, fill, numFmt = 0) => `<xf numFmtId="${numFmt}" fontId="${font}" fillId="${fill}" borderId="1" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>`;
   const side = (n) => `<${n} style="thin"><color rgb="FFB7C4BE"/></${n}>`;
   return '<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-    + '<fonts count="4"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font><font><b/><sz val="13"/><color rgb="FFFFFFFF"/><name val="Arial"/></font><font><b/><sz val="11"/><color rgb="FF0E3B30"/><name val="Arial"/></font></fonts>'
+    + '<fonts count="4"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font><font><b/><sz val="13"/><color rgb="FFFFFFFF"/><name val="Arial"/></font><font><b/><sz val="11"/><color rgb="FF' + c.main + '"/><name val="Arial"/></font></fonts>'
     + `<fills count="${fills.length + 2}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${fills.map((c) => `<fill><patternFill patternType="solid"><fgColor rgb="FF${c}"/></patternFill></fill>`).join('')}</fills>`
     + `<borders count="2"><border/><border>${side('left')}${side('right')}${side('top')}${side('bottom')}</border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs>`
     + `<cellXfs count="13"><xf/>${xf(0, 0)}${xf(0, 0, 4)}${xf(2, 2)}${xf(3, 3)}${xf(1, 4)}${xf(1, 4, 4)}${xf(3, 5)}${xf(0, 6)}${xf(0, 7)}${xf(0, 8)}${xf(0, 9)}${xf(0, 0, 3)}</cellXfs></styleSheet>`;

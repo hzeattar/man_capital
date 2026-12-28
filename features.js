@@ -3,6 +3,7 @@
 
 // المراحل اللي بيتعد فيها وقت الانتظار. «تم التعتيق في المعبر» معناها إن العداد خلص
 const TIMED = ['tunnel', 'sinai_wait', 'sinai_store'];
+const brand = require('./brand');
 const assistant = require('./actions');
 
 const parseTimes = (v) => { try { return JSON.parse(v || '{}') || {}; } catch { return {}; } };
@@ -178,7 +179,7 @@ function register(c) {
       .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
     if (messages.at(-1)?.role !== 'user') fail(400, 'اكتب سؤالك');
     const who = user.role === 'admin' ? 'المدير' : user.role === 'staff' ? 'موظف بصلاحيات محددة' : 'عميل أو مورد يشوف حسابه بس';
-    const system = `أنت المساعد الذكي لنظام حسابات شركة مان كابيتال. رد بالعربي المصري باختصار ووضوح.
+    const system = `أنت المساعد الذكي لنظام حسابات شركة ${brand.short}. رد بالعربي المصري باختصار ووضوح.
 المستخدم الحالي: ${user.name} (${who}). تاريخ النهارده ${new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' })}.
 جاوب من البيانات اللي تحت بس. لو المعلومة مش موجودة فيها قول إنها مش متاحة لحسابه، ومتخمنش أرقام.
 الإجماليات الجاهزة أدق من جمعك للسطور. المبالغ بالجنيه إلا لو العملة USD. record رقم داخلي للسطر، متذكرهوش في ردك.

@@ -1,0 +1,8 @@
+/* ألوان شعار الحقول الخضراء: أخضر زيتوني غامق + أخضر ورق فاتح */
+:root{--pine:#2f441d;--pine-2:#415d29;--leaf:#4d7514;--tint:#f1f6e6;--green:#3f6b12;--side-mute:#c3d5a3;--side-ink:#e8f0d9;--side-sub:#a9bf85;--side-link:#dbe8c2;--side-line:#5c7a3d;--side-focus:#b9e04a}
+.side .brand img{width:172px}
+.login img{width:250px}
+.login{border-top-color:#94c11c}
+.links a.on{box-shadow:inset -4px 0 0 #94c11c}
+@media (max-width:860px){.side .brand img{width:72px}}
+@media print{.letterhead img{width:140px}}

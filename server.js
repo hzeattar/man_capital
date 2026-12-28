@@ -5,6 +5,7 @@ const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const brand = require('./brand');
 const { open, hashPassword, checkPassword } = require('./db');
 const features = require('./features');
 const workers = require('./workers');
@@ -958,7 +959,8 @@ function createApp(dbFile) {
   const STATIC = {
     '/': ['index.html', 'text/html; charset=utf-8'], '/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/style.css': ['style.css', 'text/css; charset=utf-8'],
     '/features.js': ['features.js', 'text/javascript; charset=utf-8'], '/excel.js': ['excel.js', 'text/javascript; charset=utf-8'], '/workers.js': ['workers.js', 'text/javascript; charset=utf-8'],
-    '/logo.png': ['logo.png', 'image/png'], '/icon.png': ['icon.png', 'image/png'],
+    '/logo.png': ['logo.png', 'image/png'],
+    '/brand.js': ['brand.js', 'text/javascript; charset=utf-8'], '/brand.css': ['brand.css', 'text/css; charset=utf-8'], '/icon.png': ['icon.png', 'image/png'],
     ...Object.fromEntries(['arabic-400', 'arabic-600', 'latin-400', 'latin-600'].map((f) => [`/plex-${f}.woff2`, [`plex-${f}.woff2`, 'font/woff2']])),
   };
   const sha = (t) => crypto.createHash('sha256').update(t).digest('hex');
@@ -983,7 +985,10 @@ function createApp(dbFile) {
         const f = STATIC[url.pathname];
         if (!f) { res.writeHead(404); return res.end('404'); }
         res.writeHead(200, { 'Content-Type': f[1], 'Cache-Control': 'no-cache' });
-        return res.end(fs.readFileSync(path.join(__dirname, 'public', f[0])));
+        if (f[0] === 'brand.js') return res.end(brand.script());
+        if (f[0] === 'brand.css') return res.end(brand.css());
+        const file = fs.readFileSync(brand.asset(f[0]));
+        return res.end(f[0] === 'index.html' ? brand.html(file.toString()) : file);
       }
       res.setHeader('Cache-Control', 'no-store');
       // الهيدر المخصص يمنع أي موقع تاني من إرسال طلبات باسم المستخدم (CSRF)
