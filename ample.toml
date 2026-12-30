@@ -5,10 +5,10 @@ start = "node server.js"
 
 [services.man-capital.sqlite_paths]
 # النسخة المرفوعة وقت الاسترجاع، مؤقتة جنب القاعدة على نفس القرص
-"server.js:853:25@3a58d152a146fc04587c61cc22592b85fb12d3c7be156d4d16680653b33dc5dc" = "/data/hesabat.db.restore"
-"db.js:195:18@1fb1975474a168e5133ea155477747762ff4b43de61928a9b9f2ce0b0ce17d0c" = "/data/hesabat.db"
+"server.js:908:25@a04c4f5ccde4beca291ffce9775281c156ad418f3a41eca4d1869684eed53ff9" = "/data/hesabat.db.restore"
+"db.js:195:18@e563e1bc4aaabd815ba456e0b657e42a774e10bc336e485672a011e7f9eb02cb" = "/data/hesabat.db"
 # ملف اختبار مش بيشتغل على السيرفر، الإعلان ده بس عشان فحص النشر
-"test/restore.test.js:61:18@c5c0a0b44c150b11e74ad91715f6a52d8c56bd791bbf50fc18d46cc3960d40a1" = "/data/hesabat.db"
+"test/restore.test.js:64:18@46ca81fdc08014e03f935b9863648cdd528f0d87989f961559f07143bbf7ab5b" = "/data/hesabat.db"
 
 [volumes.mc-data]
 service = "man-capital"

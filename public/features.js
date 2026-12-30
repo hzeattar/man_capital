@@ -71,7 +71,8 @@ function expensesModal(truck) {
 }
 setPage('trucks', (original) => async () => {
   const loadedAt = Date.now();
-  const [content, data, expenses] = await Promise.all([original(), api('/trucks'), api('/truck-expenses')]);
+  const [data, expenses] = await Promise.all([api('/trucks'), api('/truck-expenses')]);
+  const content = await original(data);
   const root = h('div', null, content.filter(Boolean));
   const tableEl = root.querySelector('.tab-page[data-tab="moves"] table');
   if (tableEl) {
@@ -79,10 +80,12 @@ setPage('trucks', (original) => async () => {
     const headRow = tableEl.querySelector('thead tr');
     headRow.insertBefore(h('th', null, 'مدة الانتظار'), before(headRow));
     headRow.insertBefore(h('th', null, 'المصروفات'), before(headRow));
+    const totals = new Map();
+    for (const x of expenses) if (!x.voided) totals.set(x.truck_id, (totals.get(x.truck_id) || 0) + x.amount);
     for (const m of data.movements) {
       const row = tableEl.querySelector(`tr[data-id="${m.id}"]`);
       if (!row) continue;
-      const total = expenses.filter((x) => x.truck_id === m.id && !x.voided).reduce((a, x) => a + x.amount, 0);
+      const total = totals.get(m.id) || 0;
       row.insertBefore(h('td', { 'data-label': 'مدة الانتظار' }, waitingCell(m, loadedAt)), before(row));
       row.insertBefore(h('td', { 'data-label': 'المصروفات', class: 'num' },
         h('button', { type: 'button', class: 'small ghost', onclick: () => expensesModal(m) }, total ? egp(total) : 'إضافة')), before(row));
@@ -97,7 +100,7 @@ const TARGETS = { entries: 'حركة حساب', parties: 'طرف', users: 'حس�
 const FIELDS = { date: 'التاريخ', ref: 'رقم البند', kind: 'النوع', currency: 'العملة', amount: 'المبلغ', party_id: 'الطرف', description: 'البيان', notes: 'الملاحظات',
   internal: 'الملاحظة الداخلية', method: 'طريقة الدفع', name: 'الاسم', type: 'النوع', phone: 'التليفون', opening_egp: 'رصيد أول المدة (جنيه)', opening_usd: 'رصيد أول المدة (دولار)',
   active: 'الحالة', username: 'اسم المستخدم', role: 'نوع الحساب', perms: 'الصلاحيات', password_reset: 'إعادة تعيين كلمة السر', direction: 'نوع الفاتورة', trucks: 'الجرارات', tons: 'الأطنان', total: 'الإجمالي', lines: 'الأصناف',
-  arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', rate: 'سعر الصرف', item: 'الصنف', unit: 'الوحدة', qty: 'الكمية',
+  arrival_date: 'تاريخ الوصول', driver_name: 'السائق', cargo_type: 'الحمولة', coordination: 'التنسيق', stage: 'الموقف', rate: 'سعر الصرف', item: 'الصنف', qty_text: 'العدد', qty: 'العدد', items: 'الأصناف', price: 'سعر الوحدة',
   note: 'بيان المصروف', truck: 'الجرار', reason: 'سبب الحذف',
   job: 'الوظيفة', category: 'نوع العمالة', pay: 'طريقة الحساب', work_days: 'أيام العمل', overtime_rate: 'أجر الساعة الإضافية', start_date: 'تاريخ البداية',
   worker: 'العامل', worker_id: 'رقم العامل', status: 'الحالة', check_in: 'الحضور', check_out: 'الانصراف', overtime: 'ساعات إضافية', trips: 'الطلعات', voided: 'سبب الحذف' };
@@ -130,7 +133,9 @@ function auditValue(key, v, row, table) {
     try { if (typeof v === 'string') p = JSON.parse(v); } catch { return v; }
     return Object.entries(p).map(([s, l]) => `${SECTION_NAMES[s] || s}: ${l === 'edit' ? 'تعديل' : 'مشاهدة'}`).join('، ') || 'بدون';
   }
-  if (key === 'lines') return v.map((l) => `${l.item}: ${l.qty} × ${l.price}`).join('، ');
+  if (key === 'lines') return invoiceLines({ lines: v });
+  if (key === 'items') return v.map((l) => l.item + ' · ' + Quantity.display(l)).join('، ');
+  if (key === 'qty') return Quantity.display(row);
   return String(v);
 }
 function explain(a) {
@@ -138,7 +143,7 @@ function explain(a) {
   let d = {};
   try { d = a.detail ? JSON.parse(a.detail) : {}; } catch { d = {}; }
   const what = TARGETS[table] || table;
-  const lines = (row, keys) => keys.filter((k) => FIELDS[k] && row[k] !== '' && row[k] !== null && row[k] !== undefined)
+  const lines = (row, keys) => keys.filter((k) => FIELDS[k] && !(k === 'qty' && row.qty_text) && row[k] !== '' && row[k] !== null && row[k] !== undefined)
     .map((k) => h('div', { class: 'sub' }, `${FIELDS[k]}: ${auditValue(k, row[k], row, table)}`));
   if (a.action === 'restore') return ['استرجع نسخة احتياطية (البيانات كلها اتبدلت بيها)'];
   if (table.startsWith('import')) return [table === 'import_trucks' ? 'استورد حركة الجرارات من ملف الإكسيل' : 'استورد الحسابات من ملف الإكسيل'];
@@ -149,7 +154,7 @@ function explain(a) {
   if (a.action === 'create') return [`أضاف ${what} جديد`, ...lines(d, Object.keys(d))];
   if (!d.before) return [`عدّل ${what} رقم ${id}`, ...lines(d, Object.keys(d))];
   const same = (k) => JSON.stringify(d.before[k] ?? '') === JSON.stringify(d.after[k] ?? '');
-  const changed = Object.keys(d.after).filter((k) => FIELDS[k] && !same(k));
+  const changed = Object.keys(d.after).filter((k) => FIELDS[k] && !(k === 'qty' && d.after.qty_text) && !same(k));
   const title = d.after.description || d.after.name || d.after.cargo_type || d.after.item || '';
   return [`عدّل ${what} رقم ${id}${title ? ' «' + title + '»' : ''}`,
     ...(changed.length ? changed.map((k) => h('div', { class: 'sub' },

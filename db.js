@@ -218,8 +218,13 @@ function open(file) {
   };
   column('shipment_lines', 'unit', "TEXT NOT NULL DEFAULT ''");
   column('shipment_lines', 'unit_weight', 'REAL NOT NULL DEFAULT 0');
+  column('shipment_lines', 'qty_text', "TEXT NOT NULL DEFAULT ''");
   column('custody', 'party_id', 'INTEGER REFERENCES parties(id)');
   column('stock', 'unit_weight', 'REAL NOT NULL DEFAULT 0');
+  column('stock', 'qty_text', "TEXT NOT NULL DEFAULT ''");
+  // السعر اليدوي اختياري. الحركات المترحلة بتقرأ السعر والعملة من الفاتورة نفسها.
+  column('stock', 'price', 'REAL');
+  column('stock', 'currency', 'TEXT');
   column('stock', 'party_id', 'INTEGER REFERENCES parties(id)');
   column('stock', 'source_shipment_id', 'INTEGER');
   column('stock', 'source_line_id', 'INTEGER');
@@ -230,6 +235,9 @@ function open(file) {
     shipment_line_id INTEGER NOT NULL REFERENCES shipment_lines(id) ON DELETE CASCADE,
     qty REAL NOT NULL CHECK (qty > 0)
   )`);
+  db.exec(`CREATE INDEX IF NOT EXISTS shipment_items ON shipment_lines(shipment_id);
+    CREATE INDEX IF NOT EXISTS loads_by_line ON truck_load_lines(shipment_line_id);
+    CREATE INDEX IF NOT EXISTS stock_by_line ON stock(source_line_id);`);
   if (!db.prepare('SELECT 1 FROM users').get()) {
     const password = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('base64url');
     db.prepare("INSERT INTO users (username,name,role,pass) VALUES ('admin','المدير','admin',?)").run(hashPassword(password));

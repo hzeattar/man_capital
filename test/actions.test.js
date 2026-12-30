@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const cleanup = require('./cleanup');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
@@ -18,7 +19,7 @@ test('المساعد بيقترح العمليات بالصلاحيات، ومب
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hesabat-'));
   const server = createApp(path.join(dir, 't.db'));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => { ai.close(); server.close(); server.closeAllConnections(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => cleanup(dir, server, ai));
   const base = `http://127.0.0.1:${server.address().port}`;
   const login = async (username, pass) => {
     let cookie = '';

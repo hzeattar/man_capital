@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const cleanup = require('./cleanup');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
@@ -21,7 +22,7 @@ test('المساعد بيجرب الموديل التالي لو الأول زح
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hesabat-'));
   const app = createApp(path.join(dir, 'a.db'));
   for (const s of [ai, app]) await new Promise((r) => s.listen(0, '127.0.0.1', r));
-  t.after(() => { for (const s of [ai, app]) { s.close(); s.closeAllConnections(); } fs.rmSync(dir, { recursive: true, force: true }); });
+  t.after(() => cleanup(dir, app, ai));
   Object.assign(process.env, { AI_API_KEY: 'k', AI_MODEL: 'busy, good', AI_BASE_URL: `http://127.0.0.1:${ai.address().port}` });
 
   let cookie = '';

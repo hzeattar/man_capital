@@ -1,0 +1,2 @@
+# Ample matches SQLite source locations against the exact bytes of each script.
+*.js text eol=lf

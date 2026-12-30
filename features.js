@@ -1,4 +1,5 @@
 'use strict';
+const Quantity = require('./public/quantity');
 // الإضافات: مدة انتظار الجرارات، مصروفاتها، الرسوم البيانية، حاسبة الأرباح، المساعد الذكي
 
 // المراحل اللي بيتعد فيها وقت الانتظار. «تم التعتيق في المعبر» معناها إن العداد خلص
@@ -133,7 +134,7 @@ function register(c) {
       // سعر السطر متخزن بالدولار، وإجماليه بالسنت
       data.invoices = all('SELECT s.*, p.name party FROM shipments s LEFT JOIN parties p ON p.id=s.party_id WHERE s.voided IS NULL')
         .filter((s) => can(user, s.currency === 'EGP' ? 'goods' : 'usd'))
-        .map((s) => ({ record: s.id, ...readable(s), ...onTrucks('shipment_id', s.id), lines: lines.filter((l) => l.shipment_id === s.id).map((l) => ({ item: l.item, pallets: l.pallets, qty: l.qty, price: l.price, total: money(l.total) })) }));
+        .map((s) => ({ record: s.id, ...readable(s), ...onTrucks('shipment_id', s.id), lines: lines.filter((l) => l.shipment_id === s.id).map((l) => ({ item: l.item, qty: Quantity.display(l), price: l.price, total: money(l.total) })) }));
     }
     if (can(user, 'trucks')) {
       const spent = all('SELECT * FROM truck_expenses WHERE voided IS NULL');

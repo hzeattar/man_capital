@@ -8,10 +8,11 @@ const path = require('node:path');
 process.env.ADMIN_PASSWORD = 'temp-pass-123';
 const { createApp } = require('../server');
 
-async function start(t, dir, name) {
+const cleanup = require('./cleanup');
+async function start(servers, dir, name) {
   const server = createApp(path.join(dir, name));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  t.after(() => { server.close(); server.closeAllConnections(); });
+  servers.push(server);
   const base = `http://127.0.0.1:${server.address().port}/api`;
   let cookie = '';
   const call = async (method, url, body, expect = 200) => {
@@ -28,15 +29,16 @@ async function start(t, dir, name) {
 
 test('استرجاع النسخة الاحتياطية', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hesabat-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const servers = [];
+  t.after(() => cleanup(dir, ...servers));
 
-  const old = await start(t, dir, 'old.db');
+  const old = await start(servers, dir, 'old.db');
   await old('POST', '/password', { current: 'temp-pass-123', next: 'from-backup-1' });
   const party = (await old('POST', '/parties', { name: 'تاجر', type: 'client' })).id;
   await old('POST', '/entries', { date: '2026-12-01', kind: 'goods', currency: 'EGP', amount: 10, party_id: party, description: 'بضاعة' });
   const backup = await old('GET', '/backup');
 
-  const fresh = await start(t, dir, 'new.db');
+  const fresh = await start(servers, dir, 'new.db');
   await fresh('POST', '/password', { current: 'temp-pass-123', next: 'server-pass-1' });
   await fresh('POST', '/parties', { name: 'هيتمسح', type: 'client' });
   await fresh('POST', '/restore', Buffer.from('not a database'), 400);
@@ -54,8 +56,9 @@ test('استرجاع النسخة الاحتياطية', async (t) => {
 
 test('البنود من غير تاريخ بتتحسب في الأرباح وبتتذكر جنب الرسم', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hesabat-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const call = await start(t, dir, 'u.db');
+  const servers = [];
+  t.after(() => cleanup(dir, ...servers));
+  const call = await start(servers, dir, 'u.db');
   await call('POST', '/password', { current: 'temp-pass-123', next: 'new-pass-456' });
   const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(path.join(dir, 'u.db')); // الاستيراد من الإكسيل بيكتب تاريخ فاضي
